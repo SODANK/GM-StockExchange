@@ -138,7 +138,7 @@ func sccChartLegend() string {
 }
 
 func (s *NewsServer) sccClosed(w http.ResponseWriter, ctx context.Context) bool {
-	if evedb.SCCEnabled(ctx, s.db) {
+	if evedb.SCCEnabledCached(ctx, s.db) {
 		return false
 	}
 	var b strings.Builder

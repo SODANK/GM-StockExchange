@@ -305,7 +305,8 @@ var sccFilingDDL = []string{
 		score        DOUBLE NOT NULL DEFAULT 0,
 		grade        VARCHAR(4) NOT NULL DEFAULT '',
 		risk         DOUBLE NOT NULL DEFAULT 0,
-		PRIMARY KEY (corpID, day)
+		PRIMARY KEY (corpID, day),
+		KEY idx_scc_filings_day (day, corpID)
 	) ENGINE=InnoDB`,
 	`sccIndex (
 		indexID INT NOT NULL,
@@ -323,7 +324,8 @@ var sccFilingDDL = []string{
 		text   VARCHAR(255) NOT NULL,
 		ticker TINYINT NOT NULL DEFAULT 0,
 		KEY idx_scc_bulletins_at (at),
-		KEY idx_scc_bulletins_corp (corpID, at)
+		KEY idx_scc_bulletins_corp (corpID, at),
+		KEY idx_scc_bulletins_kind (kind, id)
 	) ENGINE=InnoDB`,
 	`sccStakes (
 		holderID BIGINT NOT NULL,
@@ -449,6 +451,30 @@ func SCCFilingOn(ctx context.Context, db DBTX, corpID int64, day int) (SCCFiling
 	f, err := scanSCCFiling(db.QueryRowContext(ctx, `SELECT `+sccFilingCols+` FROM sccFilings WHERE corpID = ?
 		AND day <= ? ORDER BY day DESC LIMIT 1`, corpID, day))
 	return f, err == nil
+}
+
+// SCCFilingsFrom is a listing's filings from day on, oldest first, led by the last one before it
+// (the filing in force on day): a chart's whole range in two reads rather than one a day.
+func SCCFilingsFrom(ctx context.Context, db DBTX, corpID int64, day int) ([]SCCFiling, error) {
+	var out []SCCFiling
+	if f, err := scanSCCFiling(db.QueryRowContext(ctx, `SELECT `+sccFilingCols+` FROM sccFilings WHERE corpID = ?
+		AND day < ? ORDER BY day DESC LIMIT 1`, corpID, day)); err == nil {
+		out = append(out, f)
+	}
+	rows, err := db.QueryContext(ctx, `SELECT `+sccFilingCols+` FROM sccFilings WHERE corpID = ? AND day >= ?
+		ORDER BY day`, corpID, day)
+	if err != nil {
+		return out, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		f, err := scanSCCFiling(rows)
+		if err != nil {
+			return out, err
+		}
+		out = append(out, f)
+	}
+	return out, rows.Err()
 }
 
 // SCCPrice is a listing's current price: the last trade, else the reference.

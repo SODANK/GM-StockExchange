@@ -123,7 +123,7 @@ func (s *Server) handleSCC(w http.ResponseWriter, r *http.Request) {
 	}
 	var sectorIdx []map[string]any
 	for i, name := range append([]string{"Composite"}, evedb.SCCSectors...) {
-		pts, _ := evedb.SCCIndexSeries(ctx, s.db, i, 2)
+		pts := evedb.SCCIndexSeriesCached(ctx, s.db, i, 2)
 		row := map[string]any{"ID": i, "Name": name}
 		if n := len(pts); n > 0 {
 			row["Value"], row["Members"] = pts[n-1].Value, pts[n-1].Members
@@ -143,6 +143,9 @@ func (s *Server) handleSCC(w http.ResponseWriter, r *http.Request) {
 	}
 	s.render(w, "scc.html", data)
 }
+
+// sccDetailOrders is how many open orders the drill-down lists.
+const sccDetailOrders = 300
 
 // sccDetailView is the drill-down for one listing.
 type sccDetailView struct {
@@ -275,7 +278,8 @@ func (s *Server) sccDetail(ctx context.Context, corpID int64) *sccDetailView {
 	for _, t := range trades {
 		d.Trades = append(d.Trades, sccTradeView{t, name(t.BuyerID), name(t.SellerID)})
 	}
-	orders, _ := evedb.ListShareOrders(ctx, s.db, corpID, 0)
+	// The book as the admin reads it: a market maker's ladder can run to thousands of rows.
+	orders, _ := evedb.ListShareOrdersN(ctx, s.db, corpID, 0, sccDetailOrders)
 	for _, o := range orders {
 		d.Orders = append(d.Orders, sccOrderView{o, name(o.OwnerID)})
 	}
@@ -351,6 +355,12 @@ func sccSettingFields(r evedb.SCCRules) []sccSettingField {
 		{Key: evedb.SettingSCCStopsEnabled, Label: "Stop orders", Value: b(r.Stops.Enabled), Bool: true,
 			Help: "Off refuses new stops; armed ones keep firing."},
 		{Key: evedb.SettingSCCMaxStopsPerOwner, Label: "Stops per owner", Value: strconv.Itoa(r.Stops.MaxPerOwner), Step: "1"},
+		{Key: evedb.SettingSCCMaxOrdersPerOwner, Label: "Orders per owner", Value: strconv.Itoa(r.MaxOrdersPerOwner), Step: "1",
+			Help: "Orders one pilot, bot or corporation may have waiting at once, across every listing. 0 = no cap."},
+		{Key: evedb.SettingSCCDeskLiveMs, Label: "Desk tape poll", Unit: "ms", Value: strconv.Itoa(r.DeskLiveMs), Step: "500",
+			Help: "How often every open station desk asks for new trades (1000-60000). Raise it if a crowd of open desks loads the server."},
+		{Key: evedb.SettingSCCDeskBoardMs, Label: "Desk board poll", Unit: "ms", Value: strconv.Itoa(r.DeskBoardMs), Step: "1000",
+			Help: "How often every open station desk reloads the board, the movers and the open stock (3000-600000)."},
 	}
 }
 
@@ -449,6 +459,7 @@ func (s *Server) handleSCCAction(w http.ResponseWriter, r *http.Request, ctx con
 				break
 			}
 		}
+		evedb.SCCSettingsForget() // the desks and pages read the dials through a short memo
 		if msg == "" {
 			msg = "Settings saved."
 		}

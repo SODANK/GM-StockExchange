@@ -65,13 +65,31 @@ const sccMatchBatch = 200
 // expiry, delisting refund), so wallets and holdings are pushed whoever traded.
 var SCCResultObserver func(ctx context.Context, r *SCCResult)
 
+const (
+	// sccObserveSlots is how many observers run at once. An expiry sweep or a delisting can
+	// close hundreds of orders in one go: the rest wait their turn instead of all reaching the
+	// database together.
+	sccObserveSlots = 16
+	// sccObserveBudget is the most one observer may take, so a stalled database cannot pile
+	// observers up for good.
+	sccObserveBudget = 30 * time.Second
+)
+
+var sccObserveSem = make(chan struct{}, sccObserveSlots)
+
 func sccObserve(rs ...*SCCResult) {
 	if SCCResultObserver == nil {
 		return
 	}
 	for _, r := range rs {
 		if r != nil {
-			go SCCResultObserver(context.Background(), r)
+			go func(r *SCCResult) {
+				sccObserveSem <- struct{}{}
+				defer func() { <-sccObserveSem }()
+				ctx, cancel := context.WithTimeout(context.Background(), sccObserveBudget)
+				defer cancel()
+				SCCResultObserver(ctx, r)
+			}(r)
 		}
 	}
 }
@@ -121,7 +139,8 @@ var sccTableDDL = []string{
 		source    TINYINT NOT NULL DEFAULT 0,
 		KEY idx_scc_book (corpID, isBuy, state, price, orderID),
 		KEY idx_scc_owner (ownerID, state),
-		KEY idx_scc_expiry (state, expiresAt)
+		KEY idx_scc_expiry (state, expiresAt),
+		KEY idx_scc_orders_closed (closedAt)
 	) ENGINE=InnoDB`,
 	`sccTrades (
 		tradeID     BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
@@ -150,7 +169,8 @@ var sccTableDDL = []string{
 		volume BIGINT NOT NULL DEFAULT 0,
 		value  DOUBLE NOT NULL DEFAULT 0,
 		trades INT NOT NULL DEFAULT 0,
-		PRIMARY KEY (corpID, day)
+		PRIMARY KEY (corpID, day),
+		KEY idx_scc_candles_day (day, corpID)
 	) ENGINE=InnoDB`,
 	`sccPositions (
 		holderID BIGINT NOT NULL,
@@ -189,6 +209,15 @@ var sccAlterDDL = []string{
 	`ALTER TABLE sccListings ADD COLUMN IF NOT EXISTS haltReason VARCHAR(128) NOT NULL DEFAULT ''`,
 	`ALTER TABLE sccListings ADD COLUMN IF NOT EXISTS lastHaltAt BIGINT NOT NULL DEFAULT 0`,
 	`ALTER TABLE sccListings ADD COLUMN IF NOT EXISTS secLowSince BIGINT NOT NULL DEFAULT 0`,
+	// The indexes behind the board, the charts, the sweeps and the purges: without them each
+	// of those reads the whole table, and the tables only grow.
+	`ALTER TABLE sccOrders ADD INDEX IF NOT EXISTS idx_scc_orders_closed (closedAt)`,
+	`ALTER TABLE sccCandles ADD INDEX IF NOT EXISTS idx_scc_candles_day (day, corpID)`,
+	`ALTER TABLE sccFilings ADD INDEX IF NOT EXISTS idx_scc_filings_day (day, corpID)`,
+	`ALTER TABLE sccBulletins ADD INDEX IF NOT EXISTS idx_scc_bulletins_kind (kind, id)`,
+	`ALTER TABLE sccStops ADD INDEX IF NOT EXISTS idx_scc_stops_expiry (state, expiresAt)`,
+	`ALTER TABLE sccStops ADD INDEX IF NOT EXISTS idx_scc_stops_closed (triggeredAt)`,
+	`ALTER TABLE sccAlerts ADD INDEX IF NOT EXISTS idx_scc_alerts_fired (firedAt)`,
 }
 
 // SCCConfig is the exchange's money levers.
@@ -435,6 +464,9 @@ func PlaceShareOrder(ctx context.Context, db *sql.DB, cfg SCCConfig, req SCCPlac
 			return nil, &SCCHolderCapError{Room: max(room, 0)}
 		}
 	}
+	if err := sccOrderRoom(ctx, db, req); err != nil {
+		return nil, err
+	}
 	mu := sccBookLock(req.CorpID)
 	mu.Lock()
 	defer mu.Unlock()
@@ -458,6 +490,29 @@ func PlaceShareOrder(ctx context.Context, db *sql.DB, cfg SCCConfig, req SCCPlac
 	}
 	sccObserve(res)
 	return res, nil
+}
+
+// sccOrderRoom refuses an order that would wait on the book while its owner already has
+// scc.maxOrdersPerOwner orders waiting. An immediate order never waits, and market makers and
+// treasuries quote by design, so none of them is counted. The count reads the owner index and
+// runs outside the book lock; two orders at the same instant can pass one over the cap.
+func sccOrderRoom(ctx context.Context, db *sql.DB, req SCCPlaceRequest) error {
+	if req.ExpiryDays <= 0 || req.Price == 0 || req.Source == SCCSourceMaker || req.Source == SCCSourceTreasury {
+		return nil
+	}
+	limit := SCCRulesCached(ctx, db).MaxOrdersPerOwner
+	if limit <= 0 {
+		return nil
+	}
+	var n int
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sccOrders WHERE ownerID = ? AND state = ?`,
+		req.OwnerID, SCCOrderOpen).Scan(&n); err != nil {
+		return fmt.Errorf("PlaceShareOrder open orders: %w", err)
+	}
+	if n >= limit {
+		return ErrSCCTooManyOrders
+	}
+	return nil
 }
 
 func placeShareOrderTx(ctx context.Context, tx *sql.Tx, cfg SCCConfig, req SCCPlaceRequest, now int64) (*SCCResult, error) {
@@ -897,6 +952,12 @@ func CancelShareOrdersWhere(ctx context.Context, db DBTX, ownerID, corpID int64)
 // ListShareOrders lists open orders on one book (ownerID 0) or one owner's
 // open orders everywhere (corpID 0).
 func ListShareOrders(ctx context.Context, db DBTX, corpID, ownerID int64) ([]SCCOrderRow, error) {
+	return ListShareOrdersN(ctx, db, corpID, ownerID, 0)
+}
+
+// ListShareOrdersN is ListShareOrders with at most limit rows (0 = all), for a page that shows a
+// book rather than works on it.
+func ListShareOrdersN(ctx context.Context, db DBTX, corpID, ownerID int64, limit int) ([]SCCOrderRow, error) {
 	q := `SELECT ` + sccOrderCols + ` FROM sccOrders WHERE state = 0`
 	var args []any
 	if corpID != 0 {
@@ -908,6 +969,9 @@ func ListShareOrders(ctx context.Context, db DBTX, corpID, ownerID int64) ([]SCC
 		args = append(args, ownerID)
 	}
 	q += ` ORDER BY corpID, isBuy, price, orderID`
+	if limit > 0 {
+		q += ` LIMIT ` + strconv.Itoa(limit)
+	}
 	rows, err := db.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, fmt.Errorf("ListShareOrders: %w", err)
@@ -931,6 +995,43 @@ func sccTableMissing(err error) bool { return tableMissing(err) }
 // SCCTradeRetentionDays is how long raw trades and closed orders are kept.
 // Candles are kept forever: one row per listing per day.
 const SCCTradeRetentionDays = 30
+
+// SCCDelistedRetentionDays is how long a delisted corporation's history (filings, candles, cost
+// basis, reported stakes) is kept after delisting. A listed corporation's history is kept for
+// good: its charts and indices read it.
+const SCCDelistedRetentionDays = 90
+
+// PurgeSCCDelisted trims what would otherwise grow for ever: the history of corporations
+// delisted more than SCCDelistedRetentionDays ago, stake rows that report no stake, cost-basis
+// rows that hold nothing and never realised anything, and price alerts that can never fire
+// because their stock is no longer listed. A listing that comes back starts its history anew.
+func PurgeSCCDelisted(ctx context.Context, db *sql.DB) error {
+	cut := sccNow() - SCCDelistedRetentionDays*86400
+	gone := `SELECT corpID FROM sccListings WHERE status = ` + strconv.Itoa(SCCListingDelisted) +
+		` AND delistedAt > 0 AND delistedAt < ?`
+	for _, q := range []string{
+		`DELETE FROM sccFilings WHERE corpID IN (` + gone + `)`,
+		`DELETE FROM sccCandles WHERE corpID IN (` + gone + `)`,
+		`DELETE FROM sccPositions WHERE corpID IN (` + gone + `)`,
+		`DELETE FROM sccStakes WHERE corpID IN (` + gone + `)`,
+	} {
+		if _, err := db.ExecContext(ctx, q, cut); err != nil && !sccTableMissing(err) {
+			return fmt.Errorf("PurgeSCCDelisted: %w", err)
+		}
+	}
+	for _, q := range []string{
+		// The filing pass reads a missing row as band 0, so a band-0 row says nothing.
+		`DELETE FROM sccStakes WHERE band = 0`,
+		`DELETE FROM sccPositions WHERE shares = 0 AND cost = 0 AND realized = 0`,
+		`DELETE FROM sccAlerts WHERE firedAt = 0 AND corpID NOT IN (SELECT corpID FROM sccListings WHERE status = ` +
+			strconv.Itoa(SCCListingListed) + `)`,
+	} {
+		if _, err := db.ExecContext(ctx, q); err != nil && !sccTableMissing(err) {
+			return fmt.Errorf("PurgeSCCDelisted: %w", err)
+		}
+	}
+	return nil
+}
 
 // PurgeSCCHistory drops trades and closed orders past retention.
 func PurgeSCCHistory(ctx context.Context, db *sql.DB) (trades, orders int64, err error) {

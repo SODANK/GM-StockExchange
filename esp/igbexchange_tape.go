@@ -16,14 +16,12 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	evedb "gurimoon/db"
 )
 
 const (
-	sccTapeTTL        = 10 * time.Second
 	sccTapeWidth      = 6 // quotes on one band
 	sccTapeStepSec    = 2 // the live tape advances one quote per step
 	sccFloorRefresh   = 20
@@ -105,23 +103,6 @@ func sccSignedPct(frac float64) string {
 	return "<font color=" + c + ">" + fmt.Sprintf("%+.0f%%", frac*100) + "</font>"
 }
 
-var (
-	sccSummaryMu sync.Mutex
-	sccSummary   evedb.SCCSummary
-	sccSummaryAt time.Time
-)
-
-// sccSummaryMemo is the headline numbers, memoised like the tape: every
-// Exchange page's masthead reads them.
-func sccSummaryMemo(ctx context.Context, db evedb.DBTX) evedb.SCCSummary {
-	sccSummaryMu.Lock()
-	defer sccSummaryMu.Unlock()
-	if time.Since(sccSummaryAt) >= sccTapeTTL {
-		sccSummary, sccSummaryAt = evedb.LoadSCCSummary(ctx, db), time.Now()
-	}
-	return sccSummary
-}
-
 // sccBreadth counts the board's advancers, decliners and unchanged.
 func sccBreadth(rows []evedb.SCCBoardRow) (up, down, flat int) {
 	for _, r := range rows {
@@ -159,7 +140,7 @@ func sccBreadthBar(up, down, flat, width int) string {
 func (s *NewsServer) writeSCCMasthead(ctx context.Context, b *strings.Builder) {
 	now := time.Now().UTC()
 	comp := "&mdash;"
-	if pts, _ := evedb.SCCIndexSeries(ctx, s.db, 0, 2); len(pts) > 0 {
+	if pts := evedb.SCCIndexSeriesCached(ctx, s.db, 0, 2); len(pts) > 0 {
 		last := pts[len(pts)-1]
 		chg := 0.0
 		if len(pts) > 1 && pts[0].Value > 0 {
@@ -178,7 +159,7 @@ func (s *NewsServer) writeSCCMasthead(ctx context.Context, b *strings.Builder) {
 	b.WriteString("<td valign=middle>")
 	if len(rows) > 0 {
 		up, down, flat := sccBreadth(rows)
-		sum := sccSummaryMemo(ctx, s.db)
+		sum := evedb.SCCSummaryCached(ctx, s.db)
 		b.WriteString(sccLabel("MARKET BREADTH") + "<br><font size=4><font color=" + sccUp + "><b>" + strconv.Itoa(up) +
 			"</b></font> " + sccLabel("up") + " &nbsp;<font color=" + sccDown + "><b>" + strconv.Itoa(down) + "</b></font> " +
 			sccLabel("down") + " &nbsp;<font color=" + sccFigure + "><b>" + strconv.Itoa(flat) + "</b></font> " + sccLabel("unchanged") +

@@ -43,6 +43,12 @@ const (
 	SettingSCCMinAvgSec     = "scc.minAvgSec"
 	SettingSCCNewsPerDay    = "scc.newsPerDay"
 	SettingSCCBootstrapped  = "scc.bootstrapped"
+	// The station desk's poll rates: how often every open panel asks for the live tape and for
+	// the board. A crowded server raises them to slow every desk at once, with no new patch.
+	SettingSCCDeskLiveMs  = "scc.deskLiveMs"
+	SettingSCCDeskBoardMs = "scc.deskBoardMs"
+	// SettingSCCMaxOrdersPerOwner caps the orders one owner may have waiting on the book.
+	SettingSCCMaxOrdersPerOwner = "scc.maxOrdersPerOwner"
 )
 
 // SCCRules is every listing dial, read from server_settings.
@@ -61,6 +67,11 @@ type SCCRules struct {
 	// it cannot list, and a listed one that stays there for SCCSecGraceSeconds is delisted.
 	MinAvgSec  float64
 	NewsPerDay int
+	// DeskLiveMs and DeskBoardMs are the station desk's poll rates, in milliseconds.
+	DeskLiveMs, DeskBoardMs int
+	// MaxOrdersPerOwner is how many orders one owner may have waiting on the book at once, across
+	// every listing (0 = no cap). The admin's own orders and the treasury's are not counted.
+	MaxOrdersPerOwner int
 	// Events are the material-event and halt dials (sccevents.go).
 	Events SCCEventRules
 	// Stops are the stop-order and alert dials (sccstops.go).
@@ -73,7 +84,8 @@ type SCCRules struct {
 func DefaultSCCRules() SCCRules {
 	return SCCRules{Enabled: true, BotsEnabled: true, BotMakers: 40, ReviewMinutes: 10,
 		ListingFee: 250e3, WeeklyFee: 50e3, GraceDays: 3, MinAgeDays: 1, MinMembers: 3, MinNAV: 1e6,
-		MinAvgSec: -5, NewsPerDay: 0, Events: DefaultSCCEventRules(), Stops: DefaultSCCStopRules(), SCCConfig: DefaultSCCConfig()}
+		MinAvgSec: -5, NewsPerDay: 0, DeskLiveMs: 3000, DeskBoardMs: 12000, MaxOrdersPerOwner: SCCMaxOrdersPerOwnerDefault,
+		Events: DefaultSCCEventRules(), Stops: DefaultSCCStopRules(), SCCConfig: DefaultSCCConfig()}
 }
 
 // LoadSCCRules reads every dial; anything missing or malformed keeps its default.
@@ -103,6 +115,11 @@ func LoadSCCRules(ctx context.Context, db *sql.DB) SCCRules {
 	num(SettingSCCMinMembers, &members, 0, 10000)
 	num(SettingSCCNewsPerDay, &news, 0, 100)
 	r.BotMakers, r.MinMembers, r.NewsPerDay = int(makers), int(members), int(news)
+	live, board, maxOrders := float64(r.DeskLiveMs), float64(r.DeskBoardMs), float64(r.MaxOrdersPerOwner)
+	num(SettingSCCDeskLiveMs, &live, 1000, 60000)
+	num(SettingSCCDeskBoardMs, &board, 3000, 600000)
+	num(SettingSCCMaxOrdersPerOwner, &maxOrders, 0, 100000)
+	r.DeskLiveMs, r.DeskBoardMs, r.MaxOrdersPerOwner = int(live), int(board), int(maxOrders)
 	num(SettingSCCReviewMinutes, &r.ReviewMinutes, 0, 60*24*30)
 	num(SettingSCCListingFee, &r.ListingFee, 0, 1e13)
 	num(SettingSCCWeeklyFee, &r.WeeklyFee, 0, 1e13)

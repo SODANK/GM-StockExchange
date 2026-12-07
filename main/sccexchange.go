@@ -59,7 +59,7 @@ func startSCCExchange(sqldb *sql.DB, sessReg *esp.SessionRegistry, tickMgr *tick
 	sccDeskUp.Store(true) // the station desk (sccstation.go) answers from here on
 	evedb.SCCResultObserver = func(ctx context.Context, r *evedb.SCCResult) {
 		announceSCCResult(ctx, sqldb, sessReg, r)
-		evedb.SCCDisclose(ctx, sqldb, r, evedb.LoadSCCRules(ctx, sqldb).NewsPerDay)
+		evedb.SCCDisclose(ctx, sqldb, r, evedb.SCCRulesCached(ctx, sqldb).NewsPerDay)
 	}
 	startSCCEvents(sqldb, tickMgr)
 	esp.SCCApproveHook = func(corpID int64, relaxed bool) error {
@@ -91,7 +91,12 @@ func startSCCExchange(sqldb *sql.DB, sessReg *esp.SessionRegistry, tickMgr *tick
 	esp.SCCRunFilingsHook = func() error {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 		defer cancel()
-		return sccFile(ctx, sqldb)
+		ran, err := sccFileOnce(ctx, sqldb)
+		if !ran {
+			return errors.New("a filing pass is already running; its results appear when it finishes")
+		}
+		evedb.SCCMemosForget()
+		return err
 	}
 
 	sweep := func(name string, every uint64, busy *atomic.Bool, timeout time.Duration, fn func(ctx context.Context)) {
@@ -146,9 +151,50 @@ func startSCCExchange(sqldb *sql.DB, sessReg *esp.SessionRegistry, tickMgr *tick
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 		defer cancel()
-		if err := sccFile(ctx, sqldb); err != nil {
+		if _, err := sccFileOnce(ctx, sqldb); err != nil {
 			log.Printf("[scc] boot filings: %v", err)
 		}
+	}()
+}
+
+// sccFileOnce runs a filing pass unless one is already under way (sccFilingsBusy, shared with
+// the hourly sweep): two passes at once would read and write the same day's filings and indices.
+func sccFileOnce(ctx context.Context, sqldb *sql.DB) (ran bool, err error) {
+	if !sccFilingsBusy.CompareAndSwap(false, true) {
+		return false, nil
+	}
+	defer sccFilingsBusy.Store(false)
+	return true, sccFile(ctx, sqldb)
+}
+
+// sccFilePending is set while a pass asked for by sccFileSoon waits to run: a review sweep that
+// approves five listings asks five times and gets one pass.
+var sccFilePending atomic.Bool
+
+// sccFileSoon runs a filing pass now, or as soon as the pass under way finishes, off the caller's
+// goroutine: an approval files its new listing without waiting for the next hour.
+func sccFileSoon(sqldb *sql.DB) {
+	if !sccFilePending.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		for deadline := time.Now().Add(20 * time.Minute); time.Now().Before(deadline); time.Sleep(5 * time.Second) {
+			if !sccFilingsBusy.CompareAndSwap(false, true) {
+				continue
+			}
+			// From here a new approval asks for a pass of its own: this one may read the
+			// listings before it.
+			sccFilePending.Store(false)
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+			err := sccFile(ctx, sqldb)
+			cancel()
+			sccFilingsBusy.Store(false)
+			if err != nil {
+				log.Printf("[scc] filings after review: %v", err)
+			}
+			return
+		}
+		sccFilePending.Store(false) // given up: the hourly pass files it
 	}()
 }
 
@@ -254,7 +300,9 @@ func sccReview(ctx context.Context, sqldb *sql.DB, corpID int64, relaxed bool) e
 		"Treasury orders can be placed from the Listing page of the SCC Exchange in the in-game browser.",
 		iskWhole(rules.WeeklyFee))
 	sccLetterToCEO(ctx, sqldb, corpID, "Your corporation is listed on the SCC Exchange", body)
-	return sccFile(ctx, sqldb)
+	evedb.SCCBoardForget() // the new listing shows on the board at once
+	sccFileSoon(sqldb)
+	return nil
 }
 
 // sccDelist ends a listing and says so.
@@ -344,6 +392,9 @@ func sccFees(ctx context.Context, sqldb *sql.DB) {
 	_ = evedb.PurgeSCCBulletins(ctx, sqldb)
 	_ = evedb.PurgeSCCEvents(ctx, sqldb)
 	_ = evedb.PurgeSCCStops(ctx, sqldb)
+	if err := evedb.PurgeSCCDelisted(ctx, sqldb); err != nil && !errors.Is(err, context.Canceled) {
+		log.Printf("[scc] retention: %v", err)
+	}
 }
 
 // iskWhole formats whole ISK with thousands separators.

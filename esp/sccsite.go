@@ -74,13 +74,8 @@ func (s *NewsServer) handleIGBSCC(w http.ResponseWriter, r *http.Request) {
 	var b strings.Builder
 	s.writeSCCHeader(ctx, &b, "floor")
 
-	board, err := evedb.SCCBoard(ctx, s.db, evedb.SCCListingListed)
-	if err != nil {
-		log.Printf("igb: SCCBoard: %v", err)
-		b.WriteString("<font size=4>The exchange is not available.</font>")
-		writeSCCPage(w, &b, sccFloorRefresh)
-		return
-	}
+	// The shared board (sccMemo): the floor reloads every 20 s for everyone watching.
+	board := evedb.SCCBoardCopy(ctx, s.db)
 	if len(board) == 0 {
 		b.WriteString("<br><font size=4>No corporation is listed yet. A CEO or Director can apply at any station's ")
 		b.WriteString(`<a href="` + igbSCCURL("/scc/desks") + `">Stock Exchange desk</a>.</font><br>`)
@@ -172,7 +167,7 @@ func sccTickerTag(t string) string {
 // writeSCCCompositeAndMovers is the floor's first row: the composite chart
 // with the market's movers in one panel beside it.
 func (s *NewsServer) writeSCCCompositeAndMovers(ctx context.Context, b *strings.Builder, board []evedb.SCCBoardRow) {
-	sum := sccSummaryMemo(ctx, s.db)
+	sum := evedb.SCCSummaryCached(ctx, s.db)
 	gainers, losers := []evedb.SCCBoardRow{}, []evedb.SCCBoardRow{}
 	for _, r := range board {
 		switch sccDir(r.Change).key {
@@ -237,7 +232,7 @@ func (s *NewsServer) writeSCCSectorStrip(ctx context.Context, b *strings.Builder
 	climate := evedb.SCCSectorClimate(ctx, s.db)
 	b.WriteString("<table width=100% bgcolor=" + sccPanelAlt + "><tr>")
 	for i, name := range evedb.SCCSectors {
-		pts, _ := evedb.SCCIndexSeries(ctx, s.db, i+1, 2)
+		pts := evedb.SCCIndexSeriesCached(ctx, s.db, i+1, 2)
 		b.WriteString("<td valign=top width=" + cellPct + "><font size=3><b><a href=\"" + sccSectorURL(name) + "\">" + name +
 			"</a></b></font><br>")
 		if c, ok := climate[name]; ok {
@@ -351,13 +346,7 @@ func (s *NewsServer) handleSCCListings(w http.ResponseWriter, r *http.Request) {
 	}
 	var b strings.Builder
 	s.writeSCCHeader(ctx, &b, "listings")
-	board, err := evedb.SCCBoard(ctx, s.db, evedb.SCCListingListed)
-	if err != nil {
-		log.Printf("igb: SCCBoard: %v", err)
-		b.WriteString("<font size=4>The board is not available.</font>")
-		writeSCCPage(w, &b, 0)
-		return
-	}
+	board := evedb.SCCBoardCopy(ctx, s.db) // a copy: sortSCCBoard sorts it in place
 	sortSCCBoard(board, sortKey)
 	writeSCCListings(&b, board, sortKey, view, "/scc/listings")
 	writeSCCPage(w, &b, 0)
@@ -457,7 +446,7 @@ func (s *NewsServer) handleSCCSector(w http.ResponseWriter, r *http.Request) {
 	}
 	name := evedb.SCCSectors[id-1]
 	s.writeSCCHeader(ctx, &b, "", igbCrumb{"Sectors", igbSCCURL("/scc/sector")}, igbCrumb{name, ""})
-	pts, _ := evedb.SCCIndexSeries(ctx, s.db, id, 2)
+	pts := evedb.SCCIndexSeriesCached(ctx, s.db, id, 2)
 	b.WriteString("<br><table width=100% bgcolor=" + sccPanelBG + "><tr><td valign=top width=636>")
 	b.WriteString("<font size=6><b><font color=" + sccAccent + ">" + name + "</font></b></font>")
 	if len(pts) > 0 {
@@ -482,10 +471,7 @@ func (s *NewsServer) handleSCCSector(w http.ResponseWriter, r *http.Request) {
 	}
 	b.WriteString("</td></tr></table>\n")
 
-	board, err := evedb.SCCBoard(ctx, s.db, evedb.SCCListingListed)
-	if err != nil {
-		log.Printf("igb: SCCBoard: %v", err)
-	}
+	board := evedb.SCCBoardCached(ctx, s.db)
 	var members []evedb.SCCBoardRow
 	for _, r := range board {
 		if strings.EqualFold(r.Sector, name) {

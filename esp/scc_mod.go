@@ -100,10 +100,10 @@ var siteSCC = igbSite{
 
 // galnetMarketLine is the SCC composite and its move, linked to the floor.
 func (s *NewsServer) galnetMarketLine(ctx context.Context) string {
-	if !evedb.SCCEnabled(ctx, s.db) {
+	if !evedb.SCCEnabledCached(ctx, s.db) {
 		return "The exchange is closed by the Commission."
 	}
-	sum := sccSummaryMemo(ctx, s.db)
+	sum := evedb.SCCSummaryCached(ctx, s.db)
 	if sum.Composite <= 0 {
 		return `No corporation is listed yet. <a href="` + newsHost + `/scc/">The floor</a>`
 	}
@@ -118,7 +118,7 @@ func (s *NewsServer) galnetMarketLine(ctx context.Context) string {
 func (s *NewsServer) galnetMarketPanel(ctx context.Context) igbBandPanel {
 	pn := igbBandPanel{Title: galnetTitle("SCC Exchange", "/scc/"), Note: "today's biggest moves",
 		Align: []string{"", "right", "right"}, Empty: "No listing has traded."}
-	if !evedb.SCCEnabled(ctx, s.db) {
+	if !evedb.SCCEnabledCached(ctx, s.db) {
 		pn.Empty = "The exchange is closed by the Commission."
 		return pn
 	}

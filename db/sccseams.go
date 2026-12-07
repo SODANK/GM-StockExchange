@@ -42,6 +42,10 @@ func sccRetireHolder(ctx context.Context, db DBTX, holderID int64) error {
 	if _, err := db.ExecContext(ctx, `DELETE FROM sccWatch WHERE charID = ? OR corpID = ?`, holderID, holderID); err != nil && !sccTableMissing(err) {
 		return fmt.Errorf("watchlist: %w", err)
 	}
+	// Their unfired price alerts, and anyone's on a closed corporation: none can fire now.
+	if _, err := db.ExecContext(ctx, `DELETE FROM sccAlerts WHERE firedAt = 0 AND (ownerID = ? OR corpID = ?)`, holderID, holderID); err != nil && !sccTableMissing(err) {
+		return fmt.Errorf("alerts: %w", err)
+	}
 	return nil
 }
 

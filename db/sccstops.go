@@ -80,7 +80,9 @@ func init() {
 			source       TINYINT NOT NULL DEFAULT 0,
 			note         VARCHAR(128) NOT NULL DEFAULT '',
 			KEY idx_scc_stops_book (corpID, state, isBuy, triggerPrice),
-			KEY idx_scc_stops_owner (ownerID, state)
+			KEY idx_scc_stops_owner (ownerID, state),
+			KEY idx_scc_stops_expiry (state, expiresAt),
+			KEY idx_scc_stops_closed (triggeredAt)
 		) ENGINE=InnoDB`,
 		`sccAlerts (
 			alertID   BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
@@ -91,7 +93,8 @@ func init() {
 			createdAt BIGINT NOT NULL,
 			firedAt   BIGINT NOT NULL DEFAULT 0,
 			KEY idx_scc_alerts_corp (corpID, firedAt),
-			KEY idx_scc_alerts_owner (ownerID)
+			KEY idx_scc_alerts_owner (ownerID),
+			KEY idx_scc_alerts_fired (firedAt)
 		) ENGINE=InnoDB`)
 	sccAlterDDL = append(sccAlterDDL,
 		`ALTER TABLE sccAccounts ADD COLUMN IF NOT EXISTS alertEvents TINYINT NOT NULL DEFAULT 1`)
@@ -580,7 +583,7 @@ func KickSCCStops(ctx context.Context, db *sql.DB) {
 		}
 	}
 	rows.Close()
-	cfg := LoadSCCConfig(ctx, db)
+	cfg := SCCConfigCached(ctx, db)
 	for _, id := range ids {
 		sccStopKick(db, cfg, id)
 	}

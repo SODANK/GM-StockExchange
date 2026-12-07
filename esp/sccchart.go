@@ -5,7 +5,9 @@ package esp
 // volume bars, event markers and axis labels in the font of sccfont.go.
 //
 // A listing under three days old, or any "1d" request, is charted hourly from the trade record
-// because one daily candle is a dot. Charts are cached per (subject, range, size) for five minutes.
+// because one daily candle is a dot. Charts are cached per (subject, range, size) for five minutes,
+// in a cache of at most sccChartCacheMax pictures: the URL picks the size, so nothing a browser
+// asks for can grow it without end (sccChartStore).
 
 import (
 	"bytes"
@@ -16,6 +18,7 @@ import (
 	"image/png"
 	"math"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -26,6 +29,7 @@ import (
 
 const (
 	sccChartTTL      = 5 * time.Minute
+	sccChartCacheMax = 512       // pictures kept; each is a few kilobytes of PNG
 	sccHourlyMaxAge  = 3 * 86400 // a listing younger than this charts hourly
 	sccHourlyWindow  = 48        // hours an hourly chart covers at most
 	sccChartPadLeft  = 44
@@ -441,9 +445,12 @@ func thickLineFunc(img *image.RGBA, x0, y0, x1, y1 int, col func(y int) color.RG
 	}
 }
 
+// sccPNG favours speed over the last few percent of size: charts are redrawn every five minutes.
+var sccPNG = png.Encoder{CompressionLevel: png.BestSpeed}
+
 func encodePNG(img image.Image) []byte {
 	var b bytes.Buffer
-	_ = png.Encode(&b, img)
+	_ = sccPNG.Encode(&b, img)
 	return b.Bytes()
 }
 
@@ -454,7 +461,75 @@ type sccChartEntry struct {
 	at  time.Time
 }
 
-var sccChartCache sync.Map // key → sccChartEntry
+// sccChartStore is the chart cache: bounded, and one build per picture at a time. Every floor
+// viewer asks for the same eleven charts the moment their window rolls over; the first builds
+// each, the rest wait for it rather than drawing it again.
+var sccChartStore = struct {
+	mu       sync.Mutex
+	m        map[string]sccChartEntry
+	building map[string]chan struct{}
+}{m: map[string]sccChartEntry{}, building: map[string]chan struct{}{}}
+
+// sccChartGet is the cached picture for key, building it with build when it is missing or old.
+// An empty series is drawn but not kept: a chart that failed to load is tried again next time.
+func sccChartGet(ctx context.Context, key string, build func() (sccSeries, bool), draw func(sccSeries) []byte) []byte {
+	st := &sccChartStore
+	for {
+		st.mu.Lock()
+		if e, ok := st.m[key]; ok && time.Since(e.at) < sccChartTTL {
+			st.mu.Unlock()
+			return e.png
+		}
+		wait, busy := st.building[key]
+		if !busy {
+			done := make(chan struct{})
+			st.building[key] = done
+			st.mu.Unlock()
+			s, keep := build()
+			body := draw(s)
+			st.mu.Lock()
+			delete(st.building, key)
+			close(done)
+			if keep && len(s.Values) > 0 {
+				sccChartKeep(key, body)
+			}
+			st.mu.Unlock()
+			return body
+		}
+		st.mu.Unlock()
+		select {
+		case <-wait:
+		case <-ctx.Done():
+			return draw(sccSeries{})
+		}
+	}
+}
+
+// sccChartKeep stores a picture, making room first: expired pictures go, then, if the cache is
+// still full, the oldest quarter. Called with sccChartStore.mu held.
+func sccChartKeep(key string, body []byte) {
+	st := &sccChartStore
+	if len(st.m) >= sccChartCacheMax {
+		var oldest []time.Time
+		for k, e := range st.m {
+			if time.Since(e.at) >= sccChartTTL {
+				delete(st.m, k)
+			} else {
+				oldest = append(oldest, e.at)
+			}
+		}
+		if len(st.m) >= sccChartCacheMax {
+			sort.Slice(oldest, func(i, j int) bool { return oldest[i].Before(oldest[j]) })
+			cut := oldest[len(oldest)/4]
+			for k, e := range st.m {
+				if !e.at.After(cut) {
+					delete(st.m, k)
+				}
+			}
+		}
+	}
+	st.m[key] = sccChartEntry{png: body, at: time.Now()}
+}
 
 // sccChartStyle changes whenever the drawing changes; sccChartURL carries it.
 const sccChartStyle = "2"
@@ -477,24 +552,22 @@ func sccChartDays(r string) int {
 	return 30
 }
 
-// sccFilingCache memoises filings by day within one series build.
-type sccFilingCache struct {
-	ctx    context.Context
-	db     evedb.DBTX
-	corpID int64
-	byDay  map[int]*evedb.SCCFiling
+// sccFilingWalk hands out the filing in force on each day of a chart, oldest day first: the
+// filings are read once for the whole range (evedb.SCCFilingsFrom), not once a day.
+type sccFilingWalk struct {
+	fs []evedb.SCCFiling
+	i  int
 }
 
-func (c *sccFilingCache) on(day int) *evedb.SCCFiling {
-	if f, ok := c.byDay[day]; ok {
-		return f
+// on is the latest filing on or before day; days must not go backwards.
+func (w *sccFilingWalk) on(day int) *evedb.SCCFiling {
+	for w.i+1 < len(w.fs) && w.fs[w.i+1].Day <= day {
+		w.i++
 	}
-	var p *evedb.SCCFiling
-	if f, ok := evedb.SCCFilingOn(c.ctx, c.db, c.corpID, day); ok {
-		p = &f
+	if w.i < len(w.fs) && w.fs[w.i].Day <= day {
+		return &w.fs[w.i]
 	}
-	c.byDay[day] = p
-	return p
+	return nil
 }
 
 // sccStockSeries builds a listing's chart: hourly from trades while the
@@ -506,7 +579,6 @@ func sccStockSeries(ctx context.Context, db evedb.DBTX, corpID int64, days int, 
 		return sccSeries{}
 	}
 	now := time.Now().Unix()
-	fc := &sccFilingCache{ctx: ctx, db: db, corpID: corpID, byDay: map[int]*evedb.SCCFiling{}}
 	var s sccSeries
 	var stamps []int64 // each point's unix instant, for filings and events
 	if days <= 1 || (l.ListedAt > 0 && now-l.ListedAt < sccHourlyMaxAge) {
@@ -522,6 +594,8 @@ func sccStockSeries(ctx context.Context, db evedb.DBTX, corpID int64, days int, 
 	if band {
 		s.Lo, s.Hi = make([]float64, n), make([]float64, n)
 	}
+	filings, _ := evedb.SCCFilingsFrom(ctx, db, corpID, evedb.SCCDay(stamps[0]))
+	fc := &sccFilingWalk{fs: filings}
 	for i, at := range stamps {
 		f := fc.on(evedb.SCCDay(at))
 		if f == nil {
@@ -569,7 +643,7 @@ func sccHourlySeries(ctx context.Context, db evedb.DBTX, l evedb.SCCListing, now
 	if l.ListedAt < start {
 		// The last trade before the window opens.
 		var p float64
-		if db.QueryRowContext(ctx, `SELECT price FROM sccTrades WHERE corpID = ? AND at < ? ORDER BY tradeID DESC LIMIT 1`,
+		if db.QueryRowContext(ctx, `SELECT price FROM sccTrades WHERE corpID = ? AND at < ? ORDER BY at DESC, tradeID DESC LIMIT 1`,
 			l.CorpID, start).Scan(&p) == nil && p > 0 {
 			price = p
 		}
@@ -671,10 +745,7 @@ func sccIndexChartSeries(ctx context.Context, db evedb.DBTX, indexID, days int) 
 		}
 		return s
 	}
-	board, err := evedb.SCCBoard(ctx, db, evedb.SCCListingListed)
-	if err != nil {
-		return sccSeries{}
-	}
+	board := evedb.SCCBoardCached(ctx, db)
 	now := time.Now().Unix()
 	var total []float64
 	var labels map[int]string
@@ -764,13 +835,10 @@ func serveSCCChart(w http.ResponseWriter, r *http.Request, db evedb.DBTX, th scc
 		key = "i" + strconv.Itoa(idx)
 		build = func() sccSeries { return sccIndexChartSeries(ctx, db, idx, days) }
 	default:
-		var corpID int64
-		if v := q.Get("corp"); v != "" {
-			corpID, _ = strconv.ParseInt(v, 10, 64)
-		} else if id, ok := evedb.SCCListingByTicker(ctx, db, q.Get("t")); ok {
-			corpID = id
-		}
+		corpID := sccChartCorp(ctx, db, q.Get("corp"), q.Get("t"))
 		if corpID == 0 {
+			// Not a listing: answered without drawing or keeping anything, so a made-up
+			// corporation ID costs one lookup and no memory.
 			http.NotFound(w, r)
 			return
 		}
@@ -779,16 +847,37 @@ func serveSCCChart(w http.ResponseWriter, r *http.Request, db evedb.DBTX, th scc
 		build = func() sccSeries { return sccStockSeries(ctx, db, corpID, days, band) }
 	}
 	key += "|" + themeKey + "|" + strconv.Itoa(days) + "|" + strconv.Itoa(width) + "x" + strconv.Itoa(height)
-	var body []byte
-	if e, ok := sccChartCache.Load(key); ok && time.Since(e.(sccChartEntry).at) < sccChartTTL {
-		body = e.(sccChartEntry).png
-	} else {
-		body = renderSCCChart(build(), width, height, th)
-		sccChartCache.Store(key, sccChartEntry{png: body, at: time.Now()})
-	}
+	body := sccChartGet(ctx, key,
+		func() (sccSeries, bool) { s := build(); return s, ctx.Err() == nil },
+		func(s sccSeries) []byte { return renderSCCChart(s, width, height, th) })
 	w.Header().Set("Content-Type", "image/png")
 	w.Header().Set("Cache-Control", "max-age=300")
 	w.Write(body)
+}
+
+// sccChartCorp is the corporation a chart request names, by ?corp= or ?t=, if it has ever had a
+// listing; 0 otherwise. The board memo answers for listed stocks without a query.
+func sccChartCorp(ctx context.Context, db evedb.DBTX, corp, ticker string) int64 {
+	id, _ := strconv.ParseInt(corp, 10, 64)
+	for _, r := range evedb.SCCBoardCached(ctx, db) {
+		if (id != 0 && r.CorpID == id) || (id == 0 && ticker != "" && strings.EqualFold(r.Ticker, ticker)) {
+			return r.CorpID
+		}
+	}
+	if id == 0 {
+		if ticker == "" {
+			return 0
+		}
+		var ok bool
+		if id, ok = evedb.SCCListingByTicker(ctx, db, ticker); !ok {
+			return 0
+		}
+	}
+	// Delisted and pending listings still chart (the admin page draws them).
+	if _, ok, _ := evedb.GetSCCListing(ctx, db, id); !ok {
+		return 0
+	}
+	return id
 }
 
 func atoiDefault(s string, d int) int {

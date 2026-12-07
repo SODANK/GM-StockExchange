@@ -200,7 +200,15 @@ var (
 	ErrSCCBadExpiry  = errors.New("orders run for 1, 3, 7 or 30 days")
 	ErrSCCNotListed  = errors.New("that corporation is not listed on the SCC exchange")
 	ErrSCCSelfIssuer = errors.New("a corporation trades its own stock through its treasury orders")
+	// ErrSCCTooManyOrders refuses an order that would wait while its owner already has
+	// scc.maxOrdersPerOwner orders waiting.
+	ErrSCCTooManyOrders = errors.New("you already have as many orders waiting as the exchange allows: cancel one first")
 )
+
+// SCCMaxOrdersPerOwnerDefault is scc.maxOrdersPerOwner's default. It is far above what a pilot
+// or a bot investor keeps waiting; it stops one owner from filling the book without end as the
+// exchange grows. Market makers and treasuries are not counted against it.
+const SCCMaxOrdersPerOwnerDefault = 200
 
 // SCCValidateOrder checks an order ticket before anything is escrowed.
 func SCCValidateOrder(qty int64, price float64, band SCCBand, expiryDays int) error {

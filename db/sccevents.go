@@ -474,6 +474,10 @@ func RecentSCCEvents(ctx context.Context, db DBTX, corpID, since int64, limit in
 	return out, rows.Err()
 }
 
+// sccSmallMapSweep is the size past which a per-corporation memo drops its expired entries
+// before it takes a new one, so it holds about the listings in use, never every one ever seen.
+const sccSmallMapSweep = 256
+
 // SCCShockTauDefault is the shock's decay constant: three days.
 const SCCShockTauDefault = 3 * 86400.0
 
@@ -507,6 +511,13 @@ func SCCEventShock(ctx context.Context, db DBTX, corpID int64, tauSec float64) f
 		}
 		e = sccShockEntry{at: now, evs: evs}
 		sccShockMu.Lock()
+		if len(sccShockMemo) >= sccSmallMapSweep {
+			for id, old := range sccShockMemo {
+				if now-old.at >= 60 {
+					delete(sccShockMemo, id)
+				}
+			}
+		}
 		sccShockMemo[corpID] = e
 		sccShockMu.Unlock()
 	}
@@ -517,7 +528,7 @@ func SCCEventShock(ctx context.Context, db DBTX, corpID int64, tauSec float64) f
 func SCCEventShocks(ctx context.Context, db DBTX, tauSec float64) map[int64]float64 {
 	now := sccNow()
 	out := map[int64]float64{}
-	evs, err := RecentSCCEvents(ctx, db, 0, now-SCCShockWindowDays*86400, 100000)
+	evs, err := RecentSCCEvents(ctx, db, 0, now-SCCShockWindowDays*86400, 20000)
 	if err != nil {
 		return out
 	}
@@ -603,6 +614,13 @@ func sccNoteCombat(key string, now int64, value, scale float64) (inc, total floa
 	defer sccCombatMu.Unlock()
 	w := sccCombat[key]
 	if w == nil || now-w.start >= 3600 {
+		if len(sccCombat) >= sccSmallMapSweep {
+			for k, old := range sccCombat {
+				if now-old.start >= 3600 {
+					delete(sccCombat, k)
+				}
+			}
+		}
 		w = &sccCombatWindow{start: now}
 		sccCombat[key] = w
 	}

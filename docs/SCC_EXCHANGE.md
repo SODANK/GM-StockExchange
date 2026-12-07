@@ -41,6 +41,7 @@ Paths are inside this module; `mod-rebuild.ps1` overlays `db/`, `esp/` and `main
 | `esp/sccchart.go` | PNG charts drawn with the standard library |
 | `db/sccpreview.go` | An order ticket worked out (`SCCWorkOutOrder`): value, fee, tax, shortfall. Read by the station desk. `SCCSweep`: what an Immediate order meets on the book, `SCCSweepLimit` clips it at the price |
 | `db/sccdesk.go` | Shared board reads: the 10-second board memo, fair value and upside, one chart bar a day (`SCCDailyBars`), the movers, the live tape's trade cursor (`SCCTradesSince`), news de-duplication (`SCCDedupeNews`), the service bit |
+| `db/sccmemo.go` | The shared memos behind every polled read: the dials (`SCCRulesCached`, `SCCConfigCached`, `SCCEnabledCached`), the headline numbers (`SCCSummaryCached`), the index series (`SCCIndexSeriesCached`), and the memo type the board memo uses (see "Load and growth") |
 | `db/sccoperator.go` | The desk's operator (the station owner) and the pilot's standing-based broker fee (`SCCDeskOperator`) |
 | `db/sccwatch.go` | The desk's watchlist (`sccWatch`) |
 | `main/sccstation.go` | The station desk's `sccExchange` RPC service |
@@ -499,8 +500,11 @@ status and the requirements. `ApplyListing` checks the role again and files thro
 `GetPortfolio`, `Preview`, `Place`, `Cancel`, `Watch`, `GetLive`, `GetWire`, `GetListing`,
 `ApplyListing` and `ClientError`.
 `Preview` and `Place` take `(corpID, isBuy, qty, price, days)`; days 0 is Immediate. `GetLive`
-takes the last trade id the panel has seen and answers the newer trades and a cursor, plus the
-board's quotes on the first call and every fourth. `GetWire` is the exchange-wide news. Every answer is a dict with `ok` and `reason`, so a refusal reads as a line in the panel.
+takes the last trade id the panel has seen and `wantQuotes`, and answers the newer trades and a
+cursor, plus the board's quotes when asked for (the panel asks every 12 seconds). The first call
+(id 0) answers only the cursor and the quotes: the tape starts from now. A panel from an older
+patch sends no `wantQuotes` and gets the quotes on the old rule. `GetBoard` also carries
+`livePollMs` and `boardPollMs`, the poll rates the panel uses. `GetWire` is the exchange-wide news. Every answer is a dict with `ok` and `reason`, so a refusal reads as a line in the panel.
 Each call checks that:
 
 - the exchange is up and `scc.enabled`;
@@ -512,10 +516,28 @@ and a closed corporation in anyone's list, go with `sccRetireHolder`.
 
 **Refresh.** The live tape polls `GetLive` every 3 seconds; the board, the operator strip, the
 movers, the open stock's quote and the wire reload every 12 seconds while the panel is open and
-the pilot is docked at the same station. They read the
+the pilot is docked at the same station. Both rates are the server's (`scc.deskLiveMs`,
+`scc.deskBoardMs`, sent in `GetBoard`), so an admin can slow every open desk at once. They read the
 10-second board memo the live tape shares (`SCCBoardCached`). The pilot's own figures reload on
 the `OnAccountChange` and `OnShareChange` pushes the exchange already sends. The poll stops itself
-on undock, when the panel closes, or at another station.
+on undock, when the panel closes, or at another station. A server that does not answer is asked
+less often, up to once a minute, until it does.
+
+**Keeping the panel light.** The panel sits open for long stretches, so its steady cost is kept
+small:
+
+- The tape's items sit on one strip, and only the strip moves, 20 times a second by the time that
+  passed (33 pixels a second). A slow frame does not slow the crawl.
+- A label's text is set only when it changes (`SetText`): setting it lays the label out again.
+- The tree reloads for the tape's trades at most every 6 seconds, and only when a row it shows
+  changed. A click, a search or a group opened still reloads it at once. A price the tape set is
+  kept over the board memo's older one.
+- `Fit` lays the paragraphs out again only when the panel's width moved or a tab was shown, with a
+  pass every five seconds as a backstop.
+- The Overview's books, trades and news are filled only while the Overview shows.
+- The lobby button answers at once; the panel asks the server for the board from a tasklet.
+- A new panel stops any older one still running, and a repeated error reaches the server log
+  once a minute, not once a tick.
 
 **The lobby sound.** `_LoadSvc` plays `LoadSvc_<service>In/Out`, and `eveMessages` has no row for
 this service, so a missing key would open an error box. The patch copies the market's two rows
@@ -597,6 +619,9 @@ offices.
 | `scc.haltCooldownMinutes` | 60 | No second event halt inside this |
 | `scc.stopsEnabled` | 1 | New stops accepted (armed ones keep firing) |
 | `scc.maxStopsPerOwner` | 20 | Armed stops per owner |
+| `scc.maxOrdersPerOwner` | 200 | Orders one owner may have waiting at once; Immediate, market-maker and treasury orders are not counted (0 = no cap) |
+| `scc.deskLiveMs` | 3000 | How often every open station desk polls the live tape (1000–60000) |
+| `scc.deskBoardMs` | 12000 | How often every open station desk reloads the board and the open stock (3000–600000) |
 | `scc.bootstrapped` | (set once) | Written when the module first sees the exchange |
 
 ## Tables
@@ -609,23 +634,27 @@ explicitly.
 | `sccListings` | One row per corporation that has ever applied |
 | `sccOrders` | Open orders; closed ones are kept 30 days |
 | `sccTrades` | Fills, kept 30 days |
-| `sccCandles` | One row per listing per day, kept forever |
-| `sccPositions` | Exchange cost basis for the profit/loss column |
-| `sccFilings` | One row per listing per day |
+| `sccCandles` | One row per listing per day, kept while listed and 90 days after delisting |
+| `sccPositions` | Exchange cost basis for the profit/loss column; rows that hold and realised nothing are dropped, and a delisting's go 90 days after it |
+| `sccFilings` | One row per listing per day, kept while listed and 90 days after delisting |
 | `sccIndex` | One row per index per day |
 | `sccBulletins` | Notices, kept 90 days |
-| `sccStakes` | The last reported ownership band per holder |
+| `sccStakes` | The last reported ownership band per holder; band 0 is not kept (no row reads as 0) |
 | `sccAccounts` | The retired brokerage accounts: kept, and still marks who takes event and stop letters |
 | `sccEvents` | Material events, kept 90 days |
 | `sccStops` | Stops; closed ones kept 30 days |
-| `sccAlerts` | Price alerts; fired ones kept 30 days |
+| `sccAlerts` | Price alerts; fired ones kept 30 days, unfired ones go with their stock's listing or their owner |
 | `sccMacroCursor` | Each macro source's read position |
 | `sccMacroDaily` | Daily totals and snapshots per metric |
 | `sccClimate` | One row per sector per day |
 | `sccWatch` | The station desk's watchlist: one row per pilot per starred stock |
 
 `sccListings` gained `haltUntil`, `haltReason` and `lastHaltAt`. `sccAlterDDL`
-adds them to an existing table at boot.
+adds them to an existing table at boot, and with them the indexes the board, the charts, the
+sweeps and the purges read by (`day` on candles and filings, `closedAt` on orders, expiry and
+trigger times on stops, `firedAt` on alerts, `kind` on bulletins). A new install creates them
+with the tables. The hourly purge (`sccFees`) runs `PurgeSCCDelisted` after the other retention
+passes (`SCCDelistedRetentionDays`).
 
 ## Not built (growth paths)
 
@@ -655,6 +684,32 @@ Code: `db/sccengine.go`.
   climbs every week the stock sells, which suits a desk that sets the price. On an exchange the
   VWAP already carries the market's view, and an uncapped premium compounding on it ratchets
   every listing onto its own ceiling, 20-40% over consensus in the simulation harness.
+
+## Load and growth
+
+The exchange is built so that its cost stays flat as pilots arrive and its tables stop growing
+where nothing reads them:
+
+- **Shared reads.** Every polled path (the station desk, every in-game page's masthead, the live
+  tape page, the Galnet panel) reads the board, the headline numbers, the index series and the
+  dials through one memo each (`db/sccmemo.go`), not a query per pilot. A stale memo is served
+  while one goroutine refreshes it, off any caller's context, so no request waits behind another
+  and a reload that gives up does not fail it for everyone. A failed refresh keeps the last value
+  and is not retried for two seconds. The admin page's Save forgets the dials, so a change applies
+  at once. The rule for new code: a polled path queries only the asking pilot's own data.
+- **Per-pilot memos.** The desk's gate (20 s, only when it lets the pilot in) and the operator and
+  fee (60 s) are remembered per pilot and station, at most 4096 of each.
+- **Bounded caches.** The chart cache keeps at most `sccChartCacheMax` pictures, builds each one
+  once however many browsers ask at the same moment, keeps no empty picture, and answers a chart
+  for a corporation with no listing with a 404 without drawing. Per-corporation memos (shocks,
+  combat windows) sweep their expired entries once they pass 256.
+- **Background work.** Exchange results reach the observer through at most 16 goroutines at a
+  time, each with a 30-second budget, so an expiry sweep of 500 orders queues rather than fans
+  out. A filing pass never overlaps another: an approval asks for one (`sccFileSoon`) that runs
+  when the current one finishes, and several approvals share it.
+- **Caps.** `scc.maxOrdersPerOwner` bounds what one owner keeps on the book, beside the
+  watchlist (50), stops (20 per owner) and alerts (10 per pilot).
+- **Retention.** Every table either has a retention or a reason to keep its rows (see "Tables").
 
 ## Seams and cache keys
 

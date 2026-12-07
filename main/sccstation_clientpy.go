@@ -34,8 +34,12 @@ const sccStationPy = `
 #     previewed live) and Portfolio (a scoreboard over the lists).  Group
 #     open state lives in the panel, not in listentry.Group, which keeps it
 #     in settings.  Deeper pages open in the in-game browser.
-#  3) It polls the board every 10 s while the panel is open and docked, and
-#     reloads the pilot's own figures on OnAccountChange / OnShareChange.
+#  3) It polls the live tape every 3 s and the board every 12 s while the
+#     panel is open and docked (the server can slow both: livePollMs and
+#     boardPollMs in GetBoard), and reloads the pilot's own figures on
+#     OnAccountChange / OnShareChange.  The tape moves one strip, labels are
+#     set only when their text changes, and the tree reloads for trades at
+#     most every few seconds: the panel costs little while it sits open.
 #
 #  Every figure and every rule comes from the server (sm.RemoteSvc
 #  'sccExchange'); this file only draws.
@@ -108,15 +112,25 @@ def _gm_sccexchange():
             except:
                 pass
 
+        # When each kind of error last went to the server: one report a minute per kind, so a
+        # failure that repeats every tick cannot flood the server log.
+        _sxSent = {}
+        # The desk panel that is open now.  A new one stops the old, so a lobby that reopens
+        # the service without a Reset never runs two tapes and two polls.
+        _sxLive = [None]
+
         def _SXLogErr(what):
             # The client log only reaches a running logserver.exe, so the
             # traceback also goes to the server log (sccExchange.ClientError).
             info = sys.exc_info()
-            try:
-                text = 'GuriMoon SCC desk: ' + what + '\n' + ''.join(traceback.format_exception(info[0], info[1], info[2]))
-                uthread.new(_SXSend, text[-4000:])
-            except:
-                pass
+            now = blue.os.GetTime() / 10000000.0
+            if now - _sxSent.get(what, -1000.0) >= 60.0:
+                _sxSent[what] = now
+                try:
+                    text = 'GuriMoon SCC desk: ' + what + '\n' + ''.join(traceback.format_exception(info[0], info[1], info[2]))
+                    uthread.new(_SXSend, text[-4000:])
+                except:
+                    pass
             log.LogException(extraText='GuriMoon SCC desk: ' + what, toAlertSvc=0, toMsgWindow=0)
 
         def _SXCall(method, *args):
@@ -331,6 +345,19 @@ def _gm_sccexchange():
 
         _sxDurations = [['Immediate', 0], ['Day', 1], ['3 Days', 3], ['Week', 7], ['Month', 30]]
         _sxLabelW = 110
+        # The tape's speed in pixels a second (the old one pixel every 30 ms), and how often it
+        # moves.  It steps by the time that passed, so a slow frame does not slow the crawl.
+        _sxTapeSpeed = 33.0
+        _sxTapeTick = 50
+        # The tape strip moves left forever; past this it is pulled back with its items.
+        _sxTapeRebase = -16000
+        # A trade's price stays bright in the tree this long, in seconds.
+        _sxFlashFor = 10.0
+        # The tree reloads for the tape's trades at most this often, in seconds.  A click,
+        # a search or a group opened still reloads it at once.
+        _sxTreeEvery = 6.0
+        # The quotes the tape scrolls between trades are asked for this often, in seconds.
+        _sxQuotesEvery = 12.0
 
         class SCCDeskPanel:
             __notifyevents__ = ['OnAccountChange', 'OnShareChange']
@@ -389,6 +416,20 @@ def _gm_sccexchange():
                 self.tickBusy = 0
                 self.fails = 0
                 self.sigs = {}
+                self.texts = {}
+                self.livePx = {}
+                self.treeAt = 0.0
+                self.quoteStale = 0
+                self.quotesAt = 0.0
+                self.missed = 0
+                self.skip = 0
+                self.liveMs = 3000
+                self.boardEvery = 4
+                self.tapeW = 0
+                self.stripX = 0.0
+                self.fitAt = 0.0
+                self.fitN = 0
+                self.fitDirty = 1
 
             # -- the station service contract: Initialize(panel) / Reset() ------
             def Initialize(self, panel):
@@ -414,6 +455,20 @@ def _gm_sccexchange():
                 self.wraps = []
                 self.fitW = 0
                 self.sigs = {}
+                self.texts = {}
+                self.tapeItems = []
+
+            # A label is laid out again every time its text is set, so the panel sets
+            # one only when what it says has changed.  Every refreshed label goes
+            # through here; the memo is keyed by the label and cleared with the panel.
+            def SetText(self, t, s):
+                if t is None or getattr(t, 'destroyed', 0):
+                    return
+                key = id(t)
+                if self.texts.get(key, None) == s:
+                    return
+                self.texts[key] = s
+                t.text = s
 
             def Stop(self):
                 self.closed = 1
@@ -497,7 +552,10 @@ def _gm_sccexchange():
                     apply(then, args)
 
             def TreeIfQuiet(self):
-                if self.treeStale and _SXNow() - self.touched >= 3.0:
+                # The tape's changes wait for the pilot to stop clicking, and come at most
+                # once every _sxTreeEvery seconds however busy the market is.
+                now = _SXNow()
+                if self.treeStale and now - self.touched >= 3.0 and now - self.treeAt >= _sxTreeEvery:
                     self.QueueTree()
 
             def LoadList(self, sc, rows, headers, scrolltotop=0, empty=None, fixed=0):
@@ -541,14 +599,41 @@ def _gm_sccexchange():
                 uix.GetText(text, self.par, left=0, top=4, width=480, autoHeight=1)
 
             def Open(self, panel):
+                old = _sxLive[0]
+                if old is not None and old is not self:
+                    try:
+                        old.Stop()
+                    except:
+                        sys.exc_clear()
+                _sxLive[0] = self
                 self.par = uix.GetContainer('sccdesk', align=uix.UI_ALCLIENT, where=panel, left=8, top=4)
+                # The lobby waits on Initialize, so it answers at once and the server is
+                # asked from a tasklet: the button no longer hangs on two round trips.
+                uix.GetText('Opening the Stock Exchange desk...', self.par, left=0, top=4, width=480, autoHeight=1)
+                uthread.new(self.SafeOpenBoard)
+
+            def SafeOpenBoard(self):
+                try:
+                    self.OpenBoard()
+                except:
+                    _SXLogErr('opening the desk')
+                    try:
+                        if not self.Gone():
+                            self.Closed('The Stock Exchange desk could not open; the error went to the server log.')
+                    except:
+                        sys.exc_clear()
+
+            def OpenBoard(self):
                 b = _SXCall('GetBoard')
+                if self.Gone():
+                    return
                 if b is None:
                     self.Closed('The Stock Exchange desk is closed.')
                     return
                 if not b['ok']:
                     self.Closed(b['reason'])
                     return
+                uix.Flush(self.par)
                 self.Build()
                 self.LoadBoard(b)
                 self.QueueMine()
@@ -558,9 +643,11 @@ def _gm_sccexchange():
                         first = self.watch[0]
                     self.QueueSelect(first)
                 self.LiveTick()
+                if self.Gone():
+                    return  # closed while the server answered: nothing to start
                 sm.RegisterNotify(self)
                 self.registered = 1
-                self.timer = _sxBase.AutoTimer(3000, self.Tick)
+                self.timer = _sxBase.AutoTimer(self.liveMs, self.Tick)
                 uthread.new(self.TapeLoop)
 
             # -- layout -----------------------------------------------------------
@@ -601,6 +688,11 @@ def _gm_sccexchange():
                 # The live tape: every trade as it happens, scrolling right to left.
                 tape = uix.GetContainer('scctape', align=uix.UI_ALTOP, height=22, where=par)
                 self.sr.tape = uix.GetContainer('scctapeclip', align=uix.UI_ALCLIENT, where=tape, isClipper=1)
+                # The items sit on one strip and only the strip moves: one position a tick,
+                # not one per item.
+                self.sr.tapeStrip = uix.GetContainer('scctapestrip', align=uix.UI_ALNONE, width=32000, height=22, left=0, top=0, where=self.sr.tape)
+                self.stripX = 0.0
+                self.tapeItems = []
                 _SXFill(tape, (0.0, 0.0, 0.0, 0.65))
                 uix.GetContainer('push', align=uix.UI_ALTOP, height=6, where=par)
 
@@ -817,26 +909,26 @@ def _gm_sccexchange():
                 sr = self.sr
                 r = _SXCall('GetListing')
                 if r is None:
-                    sr.lstStatus.text = 'The Stock Exchange desk did not answer.'
+                    self.SetText(self.sr.lstStatus, 'The Stock Exchange desk did not answer.')
                     return
                 if not r['ok']:
-                    sr.lstStatus.text = r['reason']
+                    self.SetText(self.sr.lstStatus, r['reason'])
                     return
                 self.lst = r
                 self.lstPending = None
                 if not r['playerCorp']:
-                    sr.lstStatus.text = r['status']
-                    sr.lstWarn.text = ''
-                    sr.lstNote.text = ''
+                    self.SetText(self.sr.lstStatus, r['status'])
+                    self.SetText(self.sr.lstWarn, '')
+                    self.SetText(self.sr.lstNote, '')
                     self.FillListingApply()
                     self.LoadList(sr.lstChecks, [], ['Requirement', 'Needs', 'Has', 'Status'])
                     return
-                sr.lstStatus.text = '<b>%s [%s]</b><br>%s' % (r['name'], r['ticker'], r['status'])
+                self.SetText(self.sr.lstStatus, '<b>%s [%s]</b><br>%s' % (r['name'], r['ticker'], r['status']))
                 warn = r['warning']
                 if warn:
                     warn = _sxDown + warn + _sxEnd
-                sr.lstWarn.text = warn
-                sr.lstNote.text = r['note']
+                self.SetText(self.sr.lstWarn, warn)
+                self.SetText(self.sr.lstNote, r['note'])
                 rows = []
                 for (label, need, have, ok) in r['checks']:
                     mark = _sxUp + 'Met' + _sxEnd
@@ -918,12 +1010,22 @@ def _gm_sccexchange():
                 w = par.absoluteRight - par.absoluteLeft
                 if w <= 0:
                     return
+                clip = self.sr.tape
+                if clip is not None and not getattr(clip, 'destroyed', 0):
+                    self.tapeW = clip.absoluteRight - clip.absoluteLeft
                 if w != self.fitW:
                     self.fitW = w
                     self.FitColumns(w)
-                for t in self.wraps:
-                    if not getattr(t, 'destroyed', 0):
-                        t.DoResize()  # lays the text out again only if its box changed
+                    self.fitDirty = 1
+                # The paragraphs are laid out again only when their boxes may have changed:
+                # the panel's width moved or a tab was shown.  Every fifth second a pass
+                # runs anyway, for any box that changed some other way.
+                self.fitN = self.fitN + 1
+                if self.fitDirty or self.fitN % 10 == 0:
+                    self.fitDirty = 0
+                    for t in self.wraps:
+                        if not getattr(t, 'destroyed', 0):
+                            t.DoResize()
                 self.FitHeights()
 
             def FitColumns(self, w):
@@ -1011,13 +1113,17 @@ def _gm_sccexchange():
             # -- tabs (form.TabGroup calls Load with the tab's key) ----------------
             def Load(self, key):
                 self.tab = key
+                self.fitDirty = 1  # its paragraphs are laid out at their box on the next Fit
                 uthread.new(self.ShowTab, key)
 
             def ShowTab(self, key):
                 if self.Gone():
                     return
                 try:
-                    if key == 'chart':
+                    if key == 'overview':
+                        if self.quoteStale:
+                            self.Want('stock', 'overview', self.FillOverviewNow)
+                    elif key == 'chart':
                         self.QueueChart(1)  # drawn already unless the stock or the size changed
                     elif key == 'mine':
                         self.QueueMine()
@@ -1048,9 +1154,9 @@ def _gm_sccexchange():
                     rateT = _sxUp + rateT + _sxEnd
                 elif rate > base + 0.0000005:
                     rateT = _sxDown + rateT + _sxEnd
-                self.sr.opWho.text = op['who']
-                self.sr.opFee.text = 'Your broker fee here: %s of an order (base %s); Immediate orders pay it only on what trades.    Sales tax: %s of what you sell, to the Commission.' % (rateT, _SXRate(base), _SXRate(op['tax']))
-                self.sr.opWhy.text = op['why']
+                self.SetText(self.sr.opWho, op['who'])
+                self.SetText(self.sr.opFee, 'Your broker fee here: %s of an order (base %s); Immediate orders pay it only on what trades.    Sales tax: %s of what you sell, to the Commission.' % (rateT, _SXRate(base), _SXRate(op['tax'])))
+                self.SetText(self.sr.opWhy, op['why'])
 
             # -- the movers cards -------------------------------------------------------
             def FillCards(self, mv):
@@ -1074,54 +1180,69 @@ def _gm_sccexchange():
                     return
                 self.tapeRunning = 1
                 try:
-                    n = 0
                     fails = 0
+                    last = _SXNow()
                     while not self.Gone():
-                        blue.pyos.synchro.Sleep(30)
-                        n = n + 1
-                        if self.fitOK and n % 16 == 1:
+                        blue.pyos.synchro.Sleep(_sxTapeTick)
+                        now = _SXNow()
+                        dt = min(0.5, max(0.0, now - last))
+                        last = now
+                        if self.fitOK and now - self.fitAt >= 0.5:
+                            self.fitAt = now
                             try:
                                 self.Fit()
                             except:
                                 self.fitOK = 0  # one report, then the layout stays as it is
                                 _SXLogErr('fitting the desk to the screen')
                         try:
-                            self.TapeStep()
+                            self.TapeStep(dt)
                             fails = 0
                         except:
                             fails = fails + 1
                             if fails == 1:
                                 _SXLogErr('the tape')  # one report per run of failures
-                            if fails >= 100:
+                            if fails >= 60:
                                 return  # three seconds of nothing but failures: the tape stops
                 finally:
                     self.tapeRunning = 0
 
-            def TapeStep(self):
-                clip = self.sr.tape
-                if clip is None or getattr(clip, 'destroyed', 0):
+            def TapeStep(self, dt):
+                # The strip moves by the time that passed; the items keep their places on
+                # it.  Fit measures the clip's width, so a tick reads no layout.
+                strip = self.sr.tapeStrip
+                if strip is None or getattr(strip, 'destroyed', 0):
                     return
-                w = clip.absoluteRight - clip.absoluteLeft
+                w = self.tapeW
                 if w <= 0:
                     return
+                self.stripX = self.stripX - dt * _sxTapeSpeed
+                x = int(self.stripX)
+                if x != strip.left:
+                    strip.left = x
                 keep = []
                 end = 0
                 for t in self.tapeItems:
-                    t.left = t.left - 1
-                    if t.left + t.width < 0:
+                    right = x + t.left + t.width
+                    if right < 0:
                         try:
-                            clip.children.remove(t)
+                            strip.children.remove(t)
                         except:
                             sys.exc_clear()
                         continue
                     keep.append(t)
-                    end = max(end, t.left + t.width)
+                    end = max(end, right)
                 self.tapeItems = keep
                 if end < w:
                     text = self.NextTapeText()
                     if text:
-                        t = uix.GetText(text, clip, align=uix.UI_ALNONE, left=max(w, end + 28), top=4, autoWidth=1, autoHeight=1, fontsize=11, singleLine=1)
+                        t = uix.GetText(text, strip, align=uix.UI_ALNONE, left=max(w, end + 28) - x, top=4, autoWidth=1, autoHeight=1, fontsize=11, singleLine=1)
                         self.tapeItems.append(t)
+                if x < _sxTapeRebase:
+                    # Pull the strip back to 0 with its items, so it never runs off its width.
+                    for t in self.tapeItems:
+                        t.left = t.left + x
+                    self.stripX = self.stripX - x
+                    strip.left = 0
 
             def NextTapeText(self):
                 if self.tapeQueue:
@@ -1135,23 +1256,32 @@ def _gm_sccexchange():
                 return '%s%s%s %s %s' % (_sxGold, ticker, _sxEnd, _SXInt(price), _SXPct(change, 1))
 
             def LiveTick(self):
-                r = _SXCall('GetLive', self.cursor)
-                if r is None or not r['ok'] or self.Gone():
-                    return
+                # 1 when the server answered, 0 when it did not (Tick backs off).  The
+                # quotes the tape scrolls between trades are asked for only when the last
+                # ones are old: most polls carry just the new trades.
+                now = _SXNow()
+                wantQuotes = now - self.quotesAt >= _sxQuotesEvery
+                r = _SXCall('GetLive', self.cursor, wantQuotes)
+                if r is None or not r['ok']:
+                    return 0
+                if self.Gone():
+                    return 1
                 first = self.cursor == 0
                 self.cursor = r['cursor']
                 if r['quotes']:
                     self.quotes = list(r['quotes'])
+                    self.quotesAt = now
                 if first:
-                    return  # the backlog is old news: the tape starts from now
-                now = _SXNow()
+                    return 1  # the backlog is old news: the tape starts from now
                 changed = 0
                 byID = {}
                 for i in range(len(self.rows)):
                     byID[self.rows[i][0]] = i
                 for (tradeID, corpID, ticker, qty, price, change) in r['trades']:
                     self.tapeQueue.append('<b>%s%s%s %s @ %s %s</b>' % (_sxGold, ticker, _sxEnd, _SXInt(qty), _SXInt(price), _SXPct(change, 1)))
-                    self.flash[corpID] = now + 8.0
+                    self.flash[corpID] = now + _sxFlashFor
+                    # The tape is fresher than the board memo: LoadBoard keeps this price.
+                    self.livePx[corpID] = (price, change, now)
                     if byID.has_key(corpID):
                         row = list(self.rows[byID[corpID]])
                         row[3] = price
@@ -1163,27 +1293,73 @@ def _gm_sccexchange():
                 if changed:
                     self.treeStale = 1
                     self.TreeIfQuiet()
+                return 1
 
             # -- the tree -------------------------------------------------------------------
             def LoadBoard(self, b):
                 self.urls = b['urls']
-                self.rows = list(b['rows'])
+                # The board comes from a memo up to ten seconds old: a price the tape set
+                # since then stays, so the tree does not step back and forth.
+                now = _SXNow()
+                for (corpID, v) in self.livePx.items():
+                    if now - v[2] >= 20.0:
+                        del self.livePx[corpID]
+                faded = 0
+                for (corpID, until) in self.flash.items():
+                    if until <= now:
+                        del self.flash[corpID]
+                        faded = 1
+                rows = list(b['rows'])
+                for i in range(len(rows)):
+                    lp = self.livePx.get(rows[i][0], None)
+                    if lp is not None:
+                        row = list(rows[i])
+                        row[3] = lp[0]
+                        row[4] = lp[1]
+                        rows[i] = tuple(row)
+                if faded or rows != self.rows or self.treeAt == 0.0:
+                    self.treeStale = 1
+                self.rows = rows
                 self.sectors = b['sectors']
-                self.watch = list(b['watch'])
+                watch = list(b['watch'])
+                if watch != self.watch:
+                    self.treeStale = 1
+                self.watch = watch
                 comp = b['composite']
                 prev = b['compositePrev']
                 line = 'COMPOSITE  <b>%.1f</b>' % comp
                 if prev > 0:
                     line = line + '  ' + _SXPct(comp / prev - 1.0, 2)
                 line = line + '   ' + str(len(b['rows'])) + ' listed'
-                self.sr.composite.text = line
+                self.SetText(self.sr.composite, line)
                 self.FillOperator(b['operator'])
                 self.Want('board', 'cards', self.FillCards, b['movers'])
-                self.treeStale = 1
                 self.TreeIfQuiet()
                 if not b['rows']:
-                    self.sr.head.text = 'No corporation is listed on the exchange today.'
+                    self.SetText(self.sr.head, 'No corporation is listed on the exchange today.')
                 self.FillWatchButton()
+                self.SetPolls(b)
+
+            def SetPolls(self, b):
+                # How often to poll is the server's to say (scc.deskLiveMs, scc.deskBoardMs),
+                # so a busy server can slow every open desk without a new patch.
+                try:
+                    live = int(b.get('livePollMs', 3000) or 3000)
+                    board = int(b.get('boardPollMs', 12000) or 12000)
+                except:
+                    sys.exc_clear()
+                    return
+                live = max(1000, live)
+                self.boardEvery = max(1, int(round(float(max(live, board)) / live)))
+                if live == self.liveMs:
+                    return
+                self.liveMs = live
+                if self.timer is not None and not self.closed:
+                    try:
+                        self.timer.KillTimer()
+                    except:
+                        sys.exc_clear()
+                    self.timer = _sxBase.AutoTimer(live, self.Tick)
 
             def Row(self, r, gi, now):
                 (corpID, ticker, name, price, change, vol, cap, fair, up, hasFair, halted, sector) = r
@@ -1216,6 +1392,7 @@ def _gm_sccexchange():
 
             def LoadTree(self):
                 self.treeStale = 0
+                self.treeAt = _SXNow()
                 rows = self.rows
                 byID = {}
                 for r in rows:
@@ -1383,13 +1560,19 @@ def _gm_sccexchange():
                 self.corpID = corpID
                 st = _SXCall('GetStock', corpID)
                 if st is None:
-                    self.sr.head.text = 'The Stock Exchange desk did not answer.'
+                    self.SetText(self.sr.head, 'The Stock Exchange desk did not answer.')
                     return
                 if not st['ok']:
-                    self.sr.head.text = st['reason']
+                    self.SetText(self.sr.head, st['reason'])
                     return
                 self.stock = st
-                self.FillQuote(st)
+                self.FillCard(st)
+                # The Overview's books, trades and news are filled only while it shows;
+                # otherwise they wait for the tab to open.
+                if self.tab == 'overview':
+                    self.FillOverview(st)
+                else:
+                    self.quoteStale = 1
                 self.FillWatchButton()
                 self.FillOrderStock(st, changed)
                 if changed:
@@ -1399,14 +1582,15 @@ def _gm_sccexchange():
                     if markTree:
                         self.QueueTree()  # the selection mark follows
 
-            def FillQuote(self, st):
+            def FillCard(self, st):
+                # The stock card above the tabs: always on screen.
                 if self.logoFor != st['corpID']:
                     self.PutLogo(self.sr.logo, st['corpID'])
                     self.logoFor = st['corpID']
                 rating = ''
                 if st['grade']:
                     rating = '      Commission rating <b>' + st['grade'] + '</b>'
-                self.sr.head.text = '<b>%s</b>  %s%s' % (st['ticker'], st['name'], rating)
+                self.SetText(self.sr.head, '<b>%s</b>  %s%s' % (st['ticker'], st['name'], rating))
                 arrow = ''
                 if st['change'] > 0.00005:
                     arrow = _sxUp + '  up ' + _sxEnd
@@ -1415,7 +1599,7 @@ def _gm_sccexchange():
                 price = '<b>%s</b> ISK  %s%s' % (_SXInt(st['price']), arrow, _SXPct(st['change'], 1))
                 if st['halt']:
                     price = price + '    ' + _sxDown + '<b>HALTED</b>' + _sxEnd
-                self.sr.price.text = price
+                self.SetText(self.sr.price, price)
                 if st['fair'] > 0 and st['hasFair']:
                     up = st['upside']
                     n = int(min(20, abs(up) * 40.0 + 0.5))
@@ -1426,9 +1610,17 @@ def _gm_sccexchange():
                     else:
                         bar = _sxDown + bar + _sxEnd
                         word = 'over'
-                    self.sr.fair.text = 'Fair value (Commission) %s ISK   %s %s   %s' % (_sxGold + _SXInt(st['fair']) + _sxEnd, _SXPct(up, 0), word, bar)
+                    self.SetText(self.sr.fair, 'Fair value (Commission) %s ISK   %s %s   %s' % (_sxGold + _SXInt(st['fair']) + _sxEnd, _SXPct(up, 0), word, bar))
                 else:
-                    self.sr.fair.text = 'Fair value: awaiting the Commission\'s first filing.'
+                    self.SetText(self.sr.fair, 'Fair value: awaiting the Commission\'s first filing.')
+
+            def FillOverviewNow(self):
+                if self.stock is not None and not self.Gone():
+                    self.FillOverview(self.stock)
+
+            def FillOverview(self, st):
+                # The Overview tab: the facts, both books, the last trades and the company's news.
+                self.quoteStale = 0
                 lines = []
                 if st['halt']:
                     lines.append(_sxDown + '<b>TRADING HALTED.</b> ' + st['halt'] + _sxEnd)
@@ -1441,7 +1633,7 @@ def _gm_sccexchange():
                 lines.append('Buy from %s    Sell for %s' % (ask, bid))
                 lines.append("Today's limits %s to %s ISK (last close %s).    Traded today %s.    Market value %s." % (_SXInt(st['lo']), _SXInt(st['hi']), _SXInt(st['ref']), _SXInt(st['vol1d']), _SXISK(st['cap'])))
                 lines.append('You own <b>%s</b> shares free to sell.    Wallet %s.' % (_SXInt(st['free']), _SXISK(st['wallet'])))
-                self.sr.facts.text = '<br>'.join(lines)
+                self.SetText(self.sr.facts, '<br>'.join(lines))
 
                 def levels(ls):
                     out = []
@@ -1472,7 +1664,7 @@ def _gm_sccexchange():
                     _SXLogErr('the news')
 
             def FillCompanyNews(self, st):
-                self.sr.newsWhat.text = st['ticker'] + ', last 30 days'
+                self.SetText(self.sr.newsWhat, st['ticker'] + ', last 30 days')
                 out = []
                 for (day, kind, sev, text, count) in st['events']:
                     more = ''
@@ -1485,7 +1677,7 @@ def _gm_sccexchange():
                 r = _SXCall('GetWire')
                 if r is None or not r['ok'] or self.Gone():
                     return
-                self.sr.newsWhat.text = 'every listing, newest first'
+                self.SetText(self.sr.newsWhat, 'every listing, newest first')
                 out = []
                 for (when, corpID, ticker, kind, text, count) in r['wire']:
                     more = ''
@@ -1542,7 +1734,7 @@ def _gm_sccexchange():
                     note = note + '  Dashed: fair value.'
                 if data['marks']:
                     note = note + '  ' + _sxGold + 'Gold' + _sxEnd + ': company news.'
-                self.sr.chartNote.text = note
+                self.SetText(self.sr.chartNote, note)
 
             # -- the order form ---------------------------------------------------------
             def GoTrade(self, isBuy, *args):
@@ -1562,13 +1754,13 @@ def _gm_sccexchange():
             def FillOrderTitle(self):
                 st = self.stock
                 if st is None:
-                    self.sr.orderTitle.text = 'Pick a company on the left.'
+                    self.SetText(self.sr.orderTitle, 'Pick a company on the left.')
                     return
                 if self.side:
                     side = _sxUp + '<b>BUY</b>' + _sxEnd
                 else:
                     side = _sxDown + '<b>SELL</b>' + _sxEnd
-                self.sr.orderTitle.text = '%s  <b>%s</b>  %s' % (side, st['ticker'], st['name'])
+                self.SetText(self.sr.orderTitle, '%s  <b>%s</b>  %s' % (side, st['ticker'], st['name']))
 
             def FillPlaceButton(self):
                 key = self.side
@@ -1588,8 +1780,8 @@ def _gm_sccexchange():
                     self.orderLogoFor = st['corpID']
                 self.FillOrderTitle()
                 (ask, bid) = self.BookTops(st)
-                self.sr.bestAsk.text = ask
-                self.sr.bestBid.text = bid
+                self.SetText(self.sr.bestAsk, ask)
+                self.SetText(self.sr.bestBid, bid)
                 if changed:
                     self.previewed = None
                     self.PutPrice()
@@ -1678,10 +1870,10 @@ def _gm_sccexchange():
                 self.DoPreview()
 
             def ClearFigures(self, what):
-                self.sr.feeT.text = '-'
-                self.sr.taxT.text = '-'
-                self.sr.totalT.text = '-'
-                self.sr.what.text = what
+                self.SetText(self.sr.feeT, '-')
+                self.SetText(self.sr.taxT, '-')
+                self.SetText(self.sr.totalT, '-')
+                self.SetText(self.sr.what, what)
 
             def DoPreview(self):
                 try:
@@ -1710,16 +1902,16 @@ def _gm_sccexchange():
                         fee = fee + ', only on what trades now)'
                     else:
                         fee = fee + ', paid now)'
-                    self.sr.feeT.text = fee
+                    self.SetText(self.sr.feeT, fee)
                     if t[1]:
-                        self.sr.taxT.text = '-   (sellers pay it)'
+                        self.SetText(self.sr.taxT, '-   (sellers pay it)')
                     else:
-                        self.sr.taxT.text = _SXISK(p['tax'])
+                        self.SetText(self.sr.taxT, _SXISK(p['tax']))
                     tot = p['total']
                     if tot < 0:
-                        self.sr.totalT.text = _sxDown + '<b>' + _SXISK(tot) + '</b>' + _sxEnd
+                        self.SetText(self.sr.totalT, _sxDown + '<b>' + _SXISK(tot) + '</b>' + _sxEnd)
                     else:
-                        self.sr.totalT.text = _sxUp + '<b>+' + _SXISK(tot) + '</b>' + _sxEnd
+                        self.SetText(self.sr.totalT, _sxUp + '<b>+' + _SXISK(tot) + '</b>' + _sxEnd)
                     lines = ['<b>' + p['head'] + '</b>', '']
                     if p['warn']:
                         lines.append(_sxDown + '<b>' + p['warn'] + '</b>' + _sxEnd)
@@ -1730,7 +1922,7 @@ def _gm_sccexchange():
                         lines.append(label + ':  <b>' + v + '</b>')
                     lines.append('')
                     lines.append(p['note'])
-                    self.sr.what.text = '<br>'.join(lines)
+                    self.SetText(self.sr.what, '<br>'.join(lines))
                     if p['canPlace']:
                         self.previewed = t
                         return 1
@@ -1759,12 +1951,12 @@ def _gm_sccexchange():
                         self.previewed = None
                         r = apply(_SXCall, ('Place',) + t)
                         if r is None:
-                            self.sr.what.text = 'The Stock Exchange desk did not answer; check your Portfolio before trying again.'
+                            self.SetText(self.sr.what, 'The Stock Exchange desk did not answer; check your Portfolio before trying again.')
                             return
                         if not r['ok']:
-                            self.sr.what.text = _sxDown + r['reason'] + _sxEnd
+                            self.SetText(self.sr.what, _sxDown + r['reason'] + _sxEnd)
                             return
-                        self.sr.what.text = '<b>' + r['message'] + '</b>'
+                        self.SetText(self.sr.what, '<b>' + r['message'] + '</b>')
                         _SXInfo(r['message'])
                         self.QueueRefresh()
                     except:
@@ -1778,10 +1970,10 @@ def _gm_sccexchange():
                     return
                 p = _SXCall('GetPortfolio')
                 if p is None:
-                    self.sr.summary.text = 'The Stock Exchange desk did not answer.'
+                    self.SetText(self.sr.summary, 'The Stock Exchange desk did not answer.')
                     return
                 if not p['ok']:
-                    self.sr.summary.text = p['reason']
+                    self.SetText(self.sr.summary, p['reason'])
                     return
                 total = p['unrealised'] + p['realised']
                 score = 'Worth <b>%s</b>    Today %s    All-time %s' % (_SXISK(p['worth']), self.Signed(p['daySwing']), self.Signed(total))
@@ -1793,10 +1985,10 @@ def _gm_sccexchange():
                 if worst is not None and worst[2] < -0.00005:
                     extra.append('Worst: <b>%s</b> %s' % (worst[1], _SXPct(worst[2], 0)))
                 extra.append('Trades this week: <b>%s</b>' % p['tradesWeek'])
-                self.sr.score.text = score + '<br>' + '    '.join(extra)
-                self.sr.summary.text = ('Wallet <b>%s</b>    Set aside for waiting buys <b>%s</b>    '
-                                        'On shares you hold %s    Taken so far %s') % (
-                    _SXISK(p['wallet']), _SXISK(p['setAside']), self.Signed(p['unrealised']), self.Signed(p['realised']))
+                self.SetText(self.sr.score, score + '<br>' + '    '.join(extra))
+                self.SetText(self.sr.summary, ('Wallet <b>%s</b>    Set aside for waiting buys <b>%s</b>    '
+                                               'On shares you hold %s    Taken so far %s') % (
+                    _SXISK(p['wallet']), _SXISK(p['setAside']), self.Signed(p['unrealised']), self.Signed(p['realised'])))
                 hs = []
                 held = []
                 for (corpID, ticker, free, onSale, last, worth, avg, gain, hasCost, listed) in p['holdings']:
@@ -1869,21 +2061,32 @@ def _gm_sccexchange():
 
             # -- refresh ------------------------------------------------------------
             def Tick(self):
-                # Every 3 s: the live tape.  Every 12 s: the board, and the open stock.
-                # One poll at a time.  A failed poll is logged and the next one tries
-                # again; five in a row and the desk polls no more.
+                # Every liveMs (3 s unless the server says otherwise): the live tape.  Every
+                # boardEvery ticks (12 s): the board, and the open stock.  One poll at a
+                # time.  A poll that raised is logged and the next one tries again; five in
+                # a row and the desk polls no more.  A server that does not answer is asked
+                # less often, up to once a minute, until it does.
                 if self.Gone():
                     self.Stop()  # undocked, panel closed or a new station: poll no more
                     return
                 if self.tickBusy:
                     return  # the last poll is still waiting on the server
+                if self.skip > 0:
+                    self.skip = self.skip - 1
+                    return
                 self.tickBusy = 1
                 try:
                     try:
                         self.ticks = self.ticks + 1
-                        self.LiveTick()
+                        if self.LiveTick():
+                            self.missed = 0
+                        else:
+                            self.missed = self.missed + 1
+                            if self.missed >= 3:
+                                self.skip = min(20, self.missed)
+                            return
                         self.TreeIfQuiet()
-                        if self.ticks % 4 == 0:
+                        if self.ticks % self.boardEvery == 0:
                             b = _SXCall('GetBoard')
                             if b is not None and b['ok'] and not self.Gone():
                                 self.LoadBoard(b)

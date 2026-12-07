@@ -41,7 +41,7 @@ func sccDeskListing(ctx context.Context, cc *callCtx) (marshal.PyDict, error) {
 	var name, ticker string
 	_ = db.QueryRowContext(ctx, `SELECT corporationName, tickerName FROM corporation WHERE corporationID = ?`, corpID).
 		Scan(&name, &ticker)
-	rules := evedb.LoadSCCRules(ctx, db)
+	rules := evedb.SCCRulesCached(ctx, db)
 	manager := evedb.SCCCanManageListing(ctx, db, cc.charID, corpID)
 	l, has, err := evedb.GetSCCListing(ctx, db, corpID)
 	if err != nil {

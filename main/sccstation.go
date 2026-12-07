@@ -18,7 +18,8 @@ package main
 //   Preview(corpID, isBuy, qty, price, days) -> the order worked out: the figures for the order
 //                                               form and its words; days 0 is Immediate
 //   Place(corpID, isBuy, qty, price, days)   -> the order, through PlaceShareOrder at the desk's fee
-//   GetLive(sinceTradeID)                    -> the live tape: fills since the cursor, and quotes
+//   GetLive(sinceTradeID, wantQuotes)        -> the live tape: fills since the cursor, and the
+//                                               quotes when asked for
 //   GetWire()                                -> the exchange-wide news wire
 //   Cancel(orderID)                          -> cancels one of the pilot's waiting orders
 //   Watch(corpID, on)                        -> stars or unstars a stock; the watchlist
@@ -48,6 +49,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -128,7 +130,7 @@ func handleSCCStationCall(cc *callCtx) error {
 	case "Watch":
 		rep, err = sccDeskWatch(ctx, cc, argInt64(arg(0)), sccArgBool(arg(1)))
 	case "GetLive":
-		rep, err = sccDeskLive(ctx, cc, argInt64(arg(0)))
+		rep, err = sccDeskLive(ctx, cc, argInt64(arg(0)), sccArgBool(arg(1)), len(args) > 1)
 	case "GetWire":
 		rep, err = sccDeskWire(ctx, cc)
 	case "GetListing":
@@ -153,15 +155,21 @@ func handleSCCStationCall(cc *callCtx) error {
 
 // sccDeskOpen checks the pilot may use the desk where they are: the exchange is up and switched
 // on, and they are docked at a station offering the service whose access rules let them in.
+// Every desk call asks, the live tape every few seconds, so a pilot let in is remembered for
+// sccDeskGateTTL (sccDeskGates); a refusal is always asked again.
 func sccDeskOpen(ctx context.Context, cc *callCtx) error {
 	if !sccDeskUp.Load() || cc.sqldb == nil {
 		return errSCCDesk("The Stock Exchange is closed.")
 	}
-	if !evedb.SCCEnabled(ctx, cc.sqldb) {
+	if !evedb.SCCEnabledCached(ctx, cc.sqldb) {
 		return errSCCDesk("The exchange is closed by the Commission for now.")
 	}
 	if cc.stationID == nil || *cc.stationID == 0 {
 		return errSCCDesk(sccDeskClosedText)
+	}
+	key := sccDeskKey{cc.charID, *cc.stationID}
+	if sccDeskGates.fresh(key) {
+		return nil
 	}
 	// The station half is one rule with the bots' (evedb.SCCDeskRefusal).
 	why, err := evedb.SCCDeskRefusal(ctx, cc.sqldb, cc.charID, *cc.stationID)
@@ -174,13 +182,88 @@ func sccDeskOpen(ctx context.Context, cc *callCtx) error {
 	if why != "" {
 		return errSCCDesk(why)
 	}
+	sccDeskGates.put(key, struct{}{})
 	return nil
 }
 
 // sccDeskOperator is who runs the desk where the pilot is docked, and the pilot's fee there.
-// Call it after sccDeskOpen.
+// Call it after sccDeskOpen. It reads the station's owner and the pilot's standings, which
+// change slowly, so it is remembered per pilot and station for sccDeskOperatorTTL.
 func sccDeskOperator(ctx context.Context, cc *callCtx, cfg evedb.SCCConfig) evedb.SCCOperator {
-	return evedb.SCCDeskOperator(ctx, cc.sqldb, cc.charID, *cc.stationID, cfg.BrokerFee)
+	key := sccDeskKey{cc.charID, *cc.stationID}
+	if op, ok := sccDeskOperators.get(key); ok && op.BaseRate == cfg.BrokerFee {
+		return op
+	}
+	op := evedb.SCCDeskOperator(ctx, cc.sqldb, cc.charID, *cc.stationID, cfg.BrokerFee)
+	if ctx.Err() == nil {
+		sccDeskOperators.put(key, op)
+	}
+	return op
+}
+
+// sccDeskKey is a pilot at a station.
+type sccDeskKey struct{ charID, stationID int64 }
+
+const (
+	sccDeskGateTTL     = 20 * time.Second
+	sccDeskOperatorTTL = time.Minute
+	// sccDeskMemoMax bounds each per-pilot memo. Entries outlive their TTL only until the next
+	// insert past this size sweeps them, so the memo is never larger than the pilots who used a
+	// desk in the last minute, and never larger than this.
+	sccDeskMemoMax = 4096
+)
+
+var (
+	sccDeskGates     = newSCCDeskMemo[struct{}](sccDeskGateTTL)
+	sccDeskOperators = newSCCDeskMemo[evedb.SCCOperator](sccDeskOperatorTTL)
+)
+
+// sccDeskMemo is a small per-pilot memo with a TTL and a size bound.
+type sccDeskMemo[T any] struct {
+	ttl time.Duration
+	mu  sync.Mutex
+	m   map[sccDeskKey]sccDeskMemoEntry[T]
+}
+
+type sccDeskMemoEntry[T any] struct {
+	v  T
+	at time.Time
+}
+
+func newSCCDeskMemo[T any](ttl time.Duration) *sccDeskMemo[T] {
+	return &sccDeskMemo[T]{ttl: ttl, m: map[sccDeskKey]sccDeskMemoEntry[T]{}}
+}
+
+func (d *sccDeskMemo[T]) get(k sccDeskKey) (T, bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	e, ok := d.m[k]
+	if !ok || time.Since(e.at) >= d.ttl {
+		var zero T
+		return zero, false
+	}
+	return e.v, true
+}
+
+func (d *sccDeskMemo[T]) fresh(k sccDeskKey) bool {
+	_, ok := d.get(k)
+	return ok
+}
+
+func (d *sccDeskMemo[T]) put(k sccDeskKey, v T) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if len(d.m) >= sccDeskMemoMax {
+		for key, e := range d.m {
+			if time.Since(e.at) >= d.ttl {
+				delete(d.m, key)
+			}
+		}
+		if len(d.m) >= sccDeskMemoMax {
+			d.m = map[sccDeskKey]sccDeskMemoEntry[T]{}
+		}
+	}
+	d.m[k] = sccDeskMemoEntry[T]{v: v, at: time.Now()}
 }
 
 // sccDeskOperatorDict is the operator strip: who runs the desk, the pilot's standing and fee, in
@@ -292,7 +375,7 @@ func sccDeskBoard(ctx context.Context, cc *callCtx) (marshal.PyDict, error) {
 			sccI(r.Volume1d), sccF(r.MarketCap), sccF(evedb.SCCBoardFairValue(r)), sccF(up), sccB(hasFair),
 			sccB(r.Halted(now)), sccS(r.Sector)))
 	}
-	sum := evedb.LoadSCCSummary(ctx, cc.sqldb)
+	sum := evedb.SCCSummaryCached(ctx, cc.sqldb)
 	// The browser pages are the market's read-only views; trading and listing are the desk's.
 	links := sccDeskDict(
 		"floor", sccS(sccDeskURL("/scc/")),
@@ -300,7 +383,8 @@ func sccDeskBoard(ctx context.Context, cc *callCtx) (marshal.PyDict, error) {
 		"disclosures", sccS(sccDeskURL("/scc/disclosures")),
 		"macro", sccS(sccDeskURL("/scc/macro")),
 		"tape", sccS(sccDeskURL("/scc/tape")))
-	cfg := evedb.LoadSCCConfig(ctx, cc.sqldb)
+	rules := evedb.SCCRulesCached(ctx, cc.sqldb)
+	cfg := rules.SCCConfig
 	mv := evedb.SCCBoardMovers(board, sccDeskMovers)
 	mover := func(rs []evedb.SCCBoardRow) marshal.PyRep {
 		var out []marshal.PyRep
@@ -317,13 +401,18 @@ func sccDeskBoard(ctx context.Context, cc *callCtx) (marshal.PyDict, error) {
 		"compositePrev", sccF(sum.CompositePrev), "urls", links,
 		"operator", sccDeskOperatorDict(sccDeskOperator(ctx, cc, cfg), cfg),
 		"movers", sccDeskDict("up", mover(mv.Up), "down", mover(mv.Down), "active", mover(mv.Active)),
-		"sectors", marshal.PyList{Items: sectors}, "watch", sccDeskWatchList(ctx, cc)), nil
+		"sectors", marshal.PyList{Items: sectors}, "watch", sccDeskWatchList(ctx, cc),
+		// How often the panel polls: the server's to say, so a crowded server can slow every
+		// open desk at once (scc.deskLiveMs, scc.deskBoardMs).
+		"livePollMs", sccI(int64(rules.DeskLiveMs)), "boardPollMs", sccI(int64(rules.DeskBoardMs))), nil
 }
 
 // sccDeskLive is the live tape: the exchange's fills since the client's cursor, each with its move
-// against the prior close, and on the first call and every fourth after it the board's quotes, so
-// the tape has something to scroll between trades.
-func sccDeskLive(ctx context.Context, cc *callCtx, since int64) (marshal.PyDict, error) {
+// against the prior close, and the board's quotes when the panel asks for them (wantQuotes), so
+// the tape has something to scroll between trades. The first call (since 0) answers only the
+// cursor and the quotes: the panel starts its tape from now. A panel from before wantQuotes
+// (one argument) gets the quotes on the old rule.
+func sccDeskLive(ctx context.Context, cc *callCtx, since int64, wantQuotes, hasWant bool) (marshal.PyDict, error) {
 	if err := sccDeskOpen(ctx, cc); err != nil {
 		return marshal.PyDict{}, err
 	}
@@ -332,11 +421,21 @@ func sccDeskLive(ctx context.Context, cc *callCtx, since int64) (marshal.PyDict,
 	for _, r := range board {
 		byID[r.CorpID] = r
 	}
-	trades, err := evedb.SCCTradesSince(ctx, cc.sqldb, since, sccDeskLiveTrades)
-	if err != nil {
-		return marshal.PyDict{}, err
-	}
+	var trades []evedb.SCCTrade
 	cursor := since
+	if since <= 0 && hasWant {
+		latest, err := evedb.SCCLatestTradeID(ctx, cc.sqldb)
+		if err != nil {
+			return marshal.PyDict{}, err
+		}
+		cursor = latest
+	} else {
+		var err error
+		trades, err = evedb.SCCTradesSince(ctx, cc.sqldb, since, sccDeskLiveTrades)
+		if err != nil {
+			return marshal.PyDict{}, err
+		}
+	}
 	var ts []marshal.PyRep
 	for _, t := range trades {
 		cursor = max(cursor, t.TradeID)
@@ -351,7 +450,10 @@ func sccDeskLive(ctx context.Context, cc *callCtx, since int64) (marshal.PyDict,
 		ts = append(ts, sccT(sccI(t.TradeID), sccI(t.CorpID), sccS(r.Ticker), sccI(t.Qty), sccF(t.Price), sccF(change)))
 	}
 	var qs []marshal.PyRep
-	if since == 0 || len(trades) == 0 || time.Now().Unix()%4 == 0 {
+	if !hasWant {
+		wantQuotes = since == 0 || len(trades) == 0 || time.Now().Unix()%4 == 0
+	}
+	if wantQuotes || since <= 0 {
 		for _, r := range board {
 			qs = append(qs, sccT(sccI(r.CorpID), sccS(r.Ticker), sccF(r.Price), sccF(r.Change)))
 		}
@@ -432,7 +534,7 @@ func sccDeskStock(ctx context.Context, cc *callCtx, corpID int64) (marshal.PyDic
 			row = r
 		}
 	}
-	cfg := evedb.LoadSCCConfig(ctx, cc.sqldb)
+	cfg := evedb.SCCConfigCached(ctx, cc.sqldb)
 	band := evedb.SCCPriceBand(l.Reference(), cfg.BandPct)
 	bids, asks, err := evedb.SCCDepth(ctx, cc.sqldb, corpID, sccDeskDepth)
 	if err != nil {
@@ -542,7 +644,7 @@ func sccDeskChart(ctx context.Context, cc *callCtx, corpID int64, days int) (mar
 			fair = evedb.SCCBoardFairValue(r)
 		}
 	}
-	band := evedb.SCCPriceBand(l.Reference(), evedb.LoadSCCConfig(ctx, cc.sqldb).BandPct)
+	band := evedb.SCCPriceBand(l.Reference(), evedb.SCCConfigCached(ctx, cc.sqldb).BandPct)
 	return sccDeskOK("days", sccI(int64(days)), "bars", marshal.PyList{Items: out}, "marks", marshal.PyList{Items: marks},
 		"fair", sccF(fair), "lo", sccF(band.Lo), "hi", sccF(band.Hi)), nil
 }
@@ -723,7 +825,7 @@ func sccDeskWorkOut(ctx context.Context, cc *callCtx, o sccDeskOrder) (sccDeskTi
 	if o.price < 1 {
 		return t, errSCCDesk("Enter the price per share, a whole number of ISK.")
 	}
-	base := evedb.LoadSCCConfig(ctx, cc.sqldb)
+	base := evedb.SCCConfigCached(ctx, cc.sqldb)
 	t.op = sccDeskOperator(ctx, cc, base)
 	t.cfg = t.op.Config(base)
 	band := evedb.SCCPriceBand(l.Reference(), base.BandPct)
@@ -904,7 +1006,7 @@ func sccDeskPlace(ctx context.Context, cc *callCtx, o sccDeskOrder) (marshal.PyD
 				time.Unix(l.HaltUntil, 0).UTC().Format("15:04") + ". Waiting orders may still be withdrawn.")
 		case errors.As(err, &capErr), errors.Is(err, evedb.ErrSCCNotListed), errors.Is(err, evedb.ErrSCCSelfIssuer),
 			errors.Is(err, evedb.ErrSCCOutOfBand), errors.Is(err, evedb.ErrSCCBadQty), errors.Is(err, evedb.ErrSCCBadPrice),
-			errors.Is(err, evedb.ErrSCCBadExpiry):
+			errors.Is(err, evedb.ErrSCCBadExpiry), errors.Is(err, evedb.ErrSCCTooManyOrders):
 			return marshal.PyDict{}, errSCCDesk(sccDeskSentence(err.Error()) + ".")
 		}
 		return marshal.PyDict{}, err

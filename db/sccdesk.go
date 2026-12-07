@@ -8,7 +8,7 @@ import (
 	"database/sql"
 	"errors"
 	"math"
-	"sync"
+	"sort"
 	"time"
 )
 
@@ -74,41 +74,32 @@ const SCCFairHorizonWeeks = 16
 
 const sccBoardTTL = 10 * time.Second
 
-var (
-	sccBoardMu   sync.Mutex
-	sccBoardRows []SCCBoardRow
-	sccBoardAt   time.Time
-)
+var sccBoardMemo = newSCCMemo[[]SCCBoardRow](sccBoardTTL)
 
 // SCCBoardCached is the listed board in ticker order, memoised for ten seconds: the live tape
 // reloads every two seconds for every pilot watching, and every open station desk polls it.
-// Callers must not modify the rows.
+// When it goes stale one goroutine reads it again while every caller keeps the last board, so
+// no request waits on another's query (sccMemo). Callers must not modify the rows: a caller
+// that sorts copies them first (SCCBoardCopy).
 func SCCBoardCached(ctx context.Context, db DBTX) []SCCBoardRow {
-	sccBoardMu.Lock()
-	defer sccBoardMu.Unlock()
-	if time.Since(sccBoardAt) < sccBoardTTL && sccBoardRows != nil {
-		return sccBoardRows
-	}
-	rows, err := SCCBoard(ctx, db, SCCListingListed)
-	if err != nil {
-		return sccBoardRows
-	}
-	// The board runs alphabetically, like a station board.
-	for i := 1; i < len(rows); i++ {
-		for j := i; j > 0 && rows[j].Ticker < rows[j-1].Ticker; j-- {
-			rows[j], rows[j-1] = rows[j-1], rows[j]
+	return sccBoardMemo.get(ctx, func(ctx context.Context) ([]SCCBoardRow, error) {
+		rows, err := SCCBoard(ctx, db, SCCListingListed)
+		if err != nil {
+			return nil, err
 		}
-	}
-	sccBoardRows, sccBoardAt = rows, time.Now()
-	return rows
+		// The board runs alphabetically, like a station board.
+		sort.SliceStable(rows, func(i, j int) bool { return rows[i].Ticker < rows[j].Ticker })
+		return rows, nil
+	})
+}
+
+// SCCBoardCopy is the cached board as a slice of the caller's own, to sort or trim.
+func SCCBoardCopy(ctx context.Context, db DBTX) []SCCBoardRow {
+	return append([]SCCBoardRow(nil), SCCBoardCached(ctx, db)...)
 }
 
 // SCCBoardForget drops the board memo, so the next read goes to the database (tests).
-func SCCBoardForget() {
-	sccBoardMu.Lock()
-	sccBoardRows, sccBoardAt = nil, time.Time{}
-	sccBoardMu.Unlock()
-}
+func SCCBoardForget() { sccBoardMemo.forget() }
 
 // SCCBoardFairValue is the SCC's projection for a stock (SCCFairValue at the neutral
 // investor's sixteen weeks), whole ISK. 0 without a filing.
@@ -244,6 +235,13 @@ func SCCTradesSince(ctx context.Context, db DBTX, sinceID int64, limit int) ([]S
 		out = append(out, t)
 	}
 	return out, rows.Err()
+}
+
+// SCCLatestTradeID is the newest fill's ID, 0 before the first: where a live tape starts.
+func SCCLatestTradeID(ctx context.Context, db DBTX) (int64, error) {
+	var id int64
+	err := db.QueryRowContext(ctx, `SELECT COALESCE(MAX(tradeID), 0) FROM sccTrades`).Scan(&id)
+	return id, err
 }
 
 // SCCNewsItem is one line of the desk's news: a company's material event or an exchange bulletin.
